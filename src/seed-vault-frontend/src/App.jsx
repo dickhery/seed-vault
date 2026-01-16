@@ -16,6 +16,18 @@ const SANITIZE_OPTS = { ALLOWED_TAGS: [], ALLOWED_ATTR: [] };
 
 DOMPurify.setConfig(SANITIZE_OPTS);
 
+const formatDurationMs = (durationMs) => {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts = [];
+  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes > 0) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds} second${seconds === 1 ? '' : 's'}`);
+  return parts.join(', ');
+};
+
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
@@ -762,6 +774,9 @@ function App() {
   }
 
   async function decryptAllForSeed(seedName) {
+    if (decryptingSeeds[seedName]) {
+      return;
+    }
     const validation = validateSeedNameClient(seedName);
     if (!validation.ok) {
       setStatus(validation.error);
@@ -784,10 +799,11 @@ function App() {
       const fallback = decryptEstimate.fallback_used || deriveEstimate.fallback_used;
       const required = Number(decryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
       const imageMention = hasImage ? ' and attached image' : '';
+      const unlockDuration = formatDurationMs(SEED_TTL_MS);
       const confirmed = window.confirm(
         `Decrypting "${normalizedName}"${imageMention} will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${
           fallback ? ' (Using fallback exchange rate estimate.)' : ''
-        } Continue?\n\nWarning: Decrypt only on trusted devices. Seed data will Auto-encrypt and clear after 5 minutes.`,
+        }\nUnlock duration: ${unlockDuration}.\n\nWarning: Decrypt only on trusted devices. Seed data will auto-encrypt and clear after ${unlockDuration}.`,
       );
       if (!confirmed) {
         setDecryptingSeeds((prev) => ({ ...prev, [seedName]: false }));
