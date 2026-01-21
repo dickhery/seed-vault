@@ -159,7 +159,7 @@ npm run generate
 - For mainnet: Switch to `"test_key_1"` or `"key_1"` and attach cycles for vetKD calls.
 
 ### Internet Identity Usage
-- **Mainnet**: Frontend uses official II at `https://identity.ic0.app` (when `DFX_NETWORK=ic`).
+- **Mainnet**: Frontend uses official II at `https://id.ai` (when `DFX_NETWORK=ic`).
 - **Local**: Deploy local II and set `CANISTER_ID_INTERNET_IDENTITY`.
 
 ### Note on Frontend Environment Variables

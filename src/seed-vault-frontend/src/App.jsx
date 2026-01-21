@@ -6,7 +6,7 @@ import CryptoJS from 'crypto-js';
 import { seed_vault_backend, createActor } from 'declarations/seed-vault-backend';
 import { DerivedPublicKey, EncryptedVetKey, TransportSecretKey } from '@dfinity/vetkeys';
 
-const II_URL = 'https://identity.ic0.app';
+const II_URL = 'https://id.ai';
 const LEDGER_FEE_E8S = 10_000;
 const MAX_SEED_CHARS = 420;
 const MAX_SEED_NAME_CHARS = 100;
