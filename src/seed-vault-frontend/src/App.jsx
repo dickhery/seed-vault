@@ -1,20 +1,60 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import DOMPurify from 'dompurify';
 import { AuthClient } from '@dfinity/auth-client';
 import { Principal } from '@dfinity/principal';
 import CryptoJS from 'crypto-js';
 import { seed_vault_backend, createActor } from 'declarations/seed-vault-backend';
 import { DerivedPublicKey, EncryptedVetKey, TransportSecretKey } from '@dfinity/vetkeys';
 
-const II_URL = 'https://id.ai';
+const DFX_REPLICA_PORT = process.env.DFX_PORT || '4943';
 const LEDGER_FEE_E8S = 10_000;
 const MAX_SEED_CHARS = 420;
 const MAX_SEED_NAME_CHARS = 100;
 const SEED_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]*[A-Za-z0-9])?$/u;
 const SEED_TTL_MS = 5 * 60 * 1000;
-const SANITIZE_OPTS = { ALLOWED_TAGS: [], ALLOWED_ATTR: [] };
-
-DOMPurify.setConfig(SANITIZE_OPTS);
+const APP_STEPS = [
+  {
+    title: 'Sign in with Internet Identity',
+    description: 'Use Internet Identity to open your private vault without creating a username or password.',
+  },
+  {
+    title: 'Fund your personal vault account',
+    description: 'Copy the generated account ID, send ICP to it, and the app will use that balance for secure actions.',
+  },
+  {
+    title: 'Save an encrypted secret',
+    description: 'Your password, recovery phrase, or other secret is encrypted in the browser before the ciphertext is stored on chain.',
+  },
+  {
+    title: 'Reveal only when you need it',
+    description: 'Decryption happens client-side, and the revealed value auto-clears after five minutes for safety.',
+  },
+];
+const SAFETY_NOTES = [
+  'Plaintext is encrypted before it is sent to the canister.',
+  'Seed names are visible only after you authenticate with your own Internet Identity.',
+  'Every decrypt action requires a fresh vetKeys derivation tied to your identity and item name.',
+  'Use trusted devices only. The app helps, but browser extensions and shared machines can still be risky.',
+];
+const PREP_CHECKLIST = [
+  'Keep an offline backup for any critical wallet recovery phrase.',
+  'Start with a small ICP deposit so you can test the workflow comfortably.',
+  'Use a clear label so you can recognize the right secret without revealing it.',
+  'Only reveal or copy secrets when you are ready to use them immediately.',
+];
+const GUEST_FEATURES = [
+  {
+    title: 'Simple by design',
+    description: 'The app guides you through sign-in, funding, saving, and revealing in a clear step-by-step flow.',
+  },
+  {
+    title: 'Built for privacy',
+    description: 'Seed Vault stores encrypted ciphertext on chain, while the readable secret stays in your browser for a short time only.',
+  },
+  {
+    title: 'Easy to audit',
+    description: 'The code is open source, so anyone can inspect how the vault works or deploy their own version.',
+  },
+];
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -58,6 +98,70 @@ function bytesToBase64(bytes) {
 
 function formatIcp(e8s) {
   return (Number(e8s) / 1e8).toFixed(6);
+}
+
+function isLocalHostname(hostname = '') {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.localhost');
+}
+
+function getIdentityProviderUrl() {
+  const localInternetIdentity = process.env.CANISTER_ID_INTERNET_IDENTITY;
+  if (process.env.DFX_NETWORK === 'ic' || !localInternetIdentity) {
+    return 'https://id.ai';
+  }
+
+  return `http://${localInternetIdentity}.localhost:${DFX_REPLICA_PORT}`;
+}
+
+function truncateMiddle(value, visibleChars = 8) {
+  if (!value || value.length <= visibleChars * 2 + 3) {
+    return value;
+  }
+
+  return `${value.slice(0, visibleChars)}...${value.slice(-visibleChars)}`;
+}
+
+function getStatusTone(message = '') {
+  const lower = message.toLowerCase();
+  if (
+    lower.includes('failed') ||
+    lower.includes('unable') ||
+    lower.includes('invalid') ||
+    lower.includes('insufficient') ||
+    lower.includes('error') ||
+    lower.includes('timeout')
+  ) {
+    return 'error';
+  }
+
+  if (
+    lower.includes('warning') ||
+    lower.includes('fallback') ||
+    lower.includes('cancelled') ||
+    lower.includes('logged out') ||
+    lower.includes('overpayment')
+  ) {
+    return 'warning';
+  }
+
+  if (
+    lower.includes('saved') ||
+    lower.includes('successful') ||
+    lower.includes('decrypted') ||
+    lower.includes('uploaded') ||
+    lower.includes('deleted') ||
+    lower.includes('payment received') ||
+    lower.includes('proceeding')
+  ) {
+    return 'success';
+  }
+
+  return 'info';
+}
+
+function scrollToSection(id) {
+  if (typeof document === 'undefined') return;
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function computeAccountId(canisterPrincipal, subaccountBytes) {
@@ -133,22 +237,14 @@ function validateSeedNameClient(rawName) {
   return { ok: true, value: normalized };
 }
 
-function validateSeedPhraseClient(rawPhrase) {
-  const trimmed = rawPhrase.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'Seed phrase is required.' };
+function validateSecretClient(rawSecret) {
+  if (!rawSecret.trim()) {
+    return { ok: false, error: 'Secret is required.' };
   }
-  if (trimmed.length > MAX_SEED_CHARS) {
-    return { ok: false, error: `Seed phrase is too long. Limit is ${MAX_SEED_CHARS} characters.` };
+  if (rawSecret.length > MAX_SEED_CHARS) {
+    return { ok: false, error: `Secret is too long. Limit is ${MAX_SEED_CHARS} characters.` };
   }
-  if (/[<>]/.test(trimmed)) {
-    return { ok: false, error: 'Angle brackets and HTML-like content are not allowed.' };
-  }
-  const words = trimmed.split(/\s+/u).filter(Boolean);
-  if (words.length < 4) {
-    return { ok: false, error: 'Seed phrase appears too short. Please double-check before saving.' };
-  }
-  return { ok: true, value: trimmed };
+  return { ok: true, value: rawSecret };
 }
 
 function getPrincipalText(identity) {
@@ -161,10 +257,6 @@ function getPrincipalText(identity) {
 
 function seedStorageKey(principalText, seedName) {
   return `seed_${principalText}_${seedName}`;
-}
-
-function sanitizeForHtml(text) {
-  return DOMPurify.sanitize(text, SANITIZE_OPTS);
 }
 
 function App() {
@@ -233,8 +325,38 @@ function App() {
     if (typeof window === 'undefined') return true;
     if (window.isSecureContext) return true;
     const { protocol, hostname } = window.location;
-    return protocol === 'https:' || hostname === 'localhost' || hostname === '127.0.0.1';
+    return protocol === 'https:' || isLocalHostname(hostname);
   }, []);
+  const statusTone = useMemo(() => getStatusTone(status), [status]);
+  const identityProviderUrl = useMemo(() => getIdentityProviderUrl(), []);
+  const identityProviderLabel = identityProviderUrl.includes('localhost')
+    ? 'Local Internet Identity'
+    : 'Internet Identity';
+  const overviewCards = useMemo(
+    () => [
+      {
+        label: 'Vault balance',
+        value: accountDetails ? `${formatIcp(accountDetails.balance)} ICP` : identity ? 'Loading...' : 'Sign in to view',
+        note: 'Funds are used for encryption, decryption, and ledger fees.',
+      },
+      {
+        label: 'Typical secure action',
+        value: estimatedCost ? `~${estimatedCost} ICP` : 'Live rate loading',
+        note: usingFallbackPricing ? 'Showing a fallback estimate until live pricing returns.' : 'Estimate updates from current pricing data.',
+      },
+      {
+        label: 'Auto-clear timer',
+        value: `${Math.floor(SEED_TTL_MS / 60000)} minutes`,
+        note: 'Revealed secrets hide and clear automatically after the timer expires.',
+      },
+      {
+        label: 'Stored items',
+        value: identity ? `${seedNames.length}` : 'Private until login',
+        note: identity ? 'Labels are visible only after you authenticate.' : 'Your vault list appears after sign-in.',
+      },
+    ],
+    [accountDetails, estimatedCost, identity, seedNames.length, usingFallbackPricing],
+  );
 
   useEffect(() => {
     if (typeof navigator !== 'undefined') {
@@ -265,12 +387,8 @@ function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const { protocol, hostname, pathname, search, hash } = window.location;
-    if (protocol !== 'https:' && hostname !== 'localhost') {
+    if (protocol !== 'https:' && !isLocalHostname(hostname)) {
       window.location.href = `https://${hostname}${pathname}${search}${hash}`;
-      return;
-    }
-    if (protocol !== 'https:') {
-      setStatus('Warning: Use HTTPS for security.');
     }
   }, []);
 
@@ -413,7 +531,7 @@ function App() {
     authClientRef.current = client;
 
     const loginOptions = {
-      identityProvider: II_URL,
+      identityProvider: identityProviderUrl,
       onSuccess: async () => {
         const loggedInIdentity = client.getIdentity();
         setIdentity(loggedInIdentity);
@@ -901,10 +1019,10 @@ function App() {
     }
     const normalizedName = nameValidation.value;
 
-    const [encryptEstimate, deriveEstimate] = await Promise.all([
-      estimateCost('encrypt', 1),
-      estimateCost('derive', 1),
-    ]);
+      const [encryptEstimate, deriveEstimate] = await Promise.all([
+        estimateCost('encrypt', 1),
+        estimateCost('derive', 1),
+      ]);
     const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
     const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
     const confirmed = window.confirm(
@@ -1015,17 +1133,17 @@ function App() {
       return;
     }
     const trimmedName = validation.value;
-    const phraseValidation = validateSeedPhraseClient(phrase);
-    if (!phraseValidation.ok) {
-      setStatus(phraseValidation.error);
+    const secretValidation = validateSecretClient(phrase);
+    if (!secretValidation.ok) {
+      setStatus(secretValidation.error);
       return;
     }
-    const trimmedPhrase = phraseValidation.value;
+    const secretText = secretValidation.value;
     setIsAddingSeed(true);
-    setStatus('Preparing to save seed...');
+    setStatus('Preparing to save secret...');
     try {
       const securityConfirmed = window.confirm(
-        'Warning: Enter and decrypt seed phrases only on trusted devices. Proceed to encrypt?',
+        'Warning: Enter and decrypt secrets only on trusted devices. Proceed to encrypt?',
       );
       if (!securityConfirmed) {
         setIsAddingSeed(false);
@@ -1033,10 +1151,10 @@ function App() {
         return;
       }
 
-    const [encryptEstimate, deriveEstimate] = await Promise.all([
-      estimateCost('encrypt', 1),
-      estimateCost('derive', 1),
-    ]);
+      const [encryptEstimate, deriveEstimate] = await Promise.all([
+        estimateCost('encrypt', 1),
+        estimateCost('derive', 1),
+      ]);
       const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
       const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
       const confirmed = window.confirm(
@@ -1058,7 +1176,7 @@ function App() {
       );
       setStatus(`Encrypting and saving "${trimmedName}"...`);
       const key = await deriveSymmetricKey(trimmedName);
-      const { cipher, iv } = await encrypt(trimmedPhrase, key);
+      const { cipher, iv } = await encrypt(secretText, key);
       let imageCipherOpt = [];
       let imageIvOpt = [];
       if (imageFile) {
@@ -1086,11 +1204,11 @@ function App() {
       }));
       await loadSeeds();
       await loadAccount();
-      setStatus('Seed saved');
+      setStatus('Secret saved');
 
       backendActor.convert_collected_icp?.().catch(() => {});
     } catch (error) {
-      setStatus('Failed to save seed. Please try again.');
+      setStatus('Failed to save secret. Please try again.');
     } finally {
       setIsAddingSeed(false);
       setLoading(false);
@@ -1153,143 +1271,251 @@ function App() {
   }
 
   return (
-    <main className="app">
-      <header>
-        <div>
+    <main className="app-shell">
+      <section className="card hero-panel">
+        <div className="hero-copy">
+          <div className="eyebrow-row">
+            <span className="eyebrow-pill">On-chain encrypted vault</span>
+            <span className="eyebrow-pill">Internet Identity sign-in</span>
+            <span className="eyebrow-pill">5 minute auto-clear</span>
+          </div>
           <h1>Seed Vault</h1>
-          <p>Store and decrypt your seed phrases securely with vetKeys and AES-GCM.</p>
-          <p>
-            For questions or more details, see the README in our
-            {' '}
-            <a
-              href="https://github.com/dickhery/seed-vault"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              GitHub repository
-            </a>
-            . Feel free to examine the code or deploy your own version.
+          <p className="hero-lead">A simpler way to protect passwords and recovery phrases on the Internet Computer.</p>
+          <p className="hero-description">
+            Seed Vault encrypts your secret in the browser with a vetKeys-derived key, stores only the encrypted
+            payload on chain, and reveals it only after you authenticate and approve the action. The interface below
+            walks new users through funding, saving, and safely revealing a secret step by step.
           </p>
-        </div>
-        <div className="auth">
-          {identity ? (
-            <>
-              <span className="tag">Logged in</span>
-              <button onClick={logout}>Logout</button>
-            </>
-          ) : (
-            <>
-              {!isSecureContext && (
-                <p className="status warning">
-                  WebAuthn is blocked on insecure origins. Open the app via HTTPS or localhost, then try again.
-                </p>
-              )}
-              <button onClick={login} disabled={!isSecureContext || !authReady}>
-                Login with Internet Identity
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
-      {identity ? (
-        <div className="content">
-          <section className="card">
-            <h2>Billing & Funding</h2>
-            {accountDetails ? (
+          <div className="hero-actions">
+            {identity ? (
               <>
-                <div className="account-line">
-                  <p>Deposit ICP to Account ID:</p>
-                  <div className="account-id-container">
-                    <strong className="account-id">
-                      {accountId || 'Computing...'}
-                    </strong>
-                    <button
-                      type="button"
-                      className={`copy-button ${copyStatus === 'Copied!' ? 'copied' : ''}`}
-                      onClick={async () => {
-                        if (!isSecureContext) {
-                          setStatus('Copy is only available over HTTPS or localhost.');
-                          return;
-                        }
-                        if (!accountId) {
-                          setStatus('Account ID is still computing. Please try again.');
-                          return;
-                        }
-                        await navigator.clipboard.writeText(accountId);
-                        setCopyStatus('Copied!');
-                        setTimeout(() => setCopyStatus(''), 2000);
-                      }}
-                    >
-                      {copyStatus || 'Copy'}
-                    </button>
-                  </div>
-                </div>
-                <p>
-                  Available balance for this app:{' '}
-                  <strong>{formatIcp(accountDetails.balance)} ICP</strong>
-                </p>
-                <p>
-                  Canister cycles: <strong>{canisterCycles.toLocaleString()}</strong>
-                </p>
-                <details>
-                  <summary>View pricing info</summary>
-                  <div>
-                      <p className="muted">A 0.0001 ICP ledger fee is reserved for each charge.</p>
-                      <p className="muted">
-                        Estimated cost per encrypt/decrypt: ~
-                        {estimatedCost ? `${estimatedCost} ICP` : 'loading...'}
-                      </p>
-                    <p className="muted">
-                      Last refreshed:{' '}
-                      {estimateTimestamp
-                        ? new Date(estimateTimestamp).toLocaleString()
-                        : 'not yet updated'}
-                    </p>
-                    <p className="muted">
-                      Pricing adjusts dynamically based on the current ICP/XDR exchange rate and may change
-                      frequently.
-                    </p>
-                    {usingFallbackPricing && (
-                      <p className="status warning">
-                        Live exchange rate unavailable; showing the last known estimate. Use "Refresh balance &
-                        cycles" to retry live pricing before paying.
-                      </p>
-                    )}
-                  </div>
-                </details>
+                <button type="button" onClick={() => scrollToSection('save-secret')}>
+                  Save a secret
+                </button>
+                <button type="button" className="secondary-button" onClick={() => scrollToSection('fund-vault')}>
+                  Fund vault
+                </button>
+                <button type="button" className="ghost-button" onClick={logout}>
+                  Log out
+                </button>
               </>
             ) : (
-              <p className="muted">Loading account details...</p>
+              <>
+                <button type="button" onClick={login} disabled={!isSecureContext || !authReady}>
+                  {authReady ? 'Open with Internet Identity' : 'Preparing sign-in...'}
+                </button>
+                <a
+                  className="inline-link"
+                  href="https://github.com/dickhery/seed-vault"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  View the source code
+                </a>
+              </>
             )}
-            <button onClick={loadAccount} disabled={isRefreshing || loading} className={isRefreshing ? 'button-loading' : ''}>
-              Refresh balance & cycles
-              {isRefreshing && <span className="loading-spinner" />}
-            </button>
+          </div>
+          <div className="meta-row">
+            <span className="meta-chip">{identity ? 'Vault unlocked' : 'Vault locked'}</span>
+            <span className="meta-chip">{identityProviderLabel}</span>
+            {identity && (
+              <span className="meta-chip mono" title={principalText}>
+                Principal {truncateMiddle(principalText, 10)}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="hero-stats">
+          {overviewCards.map((card) => (
+            <article key={card.label} className="stat-card">
+              <p className="stat-label">{card.label}</p>
+              <p className="stat-value">{card.value}</p>
+              <p className="stat-note">{card.note}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      {status && (
+        <section className={`status-banner status-${statusTone}`} role="status">
+          <p className="status-title">
+            {statusTone === 'error'
+              ? 'Something needs attention'
+              : statusTone === 'success'
+                ? 'Action completed'
+                : statusTone === 'warning'
+                  ? 'Heads up'
+                  : 'Current status'}
+          </p>
+          <p>{status}</p>
+        </section>
+      )}
+
+      {showProcessingNotice && (
+        <section className="processing-notice" role="status">
+          Processing can take up to 45 seconds because the app waits for secure key derivation and blockchain
+          confirmations. Keep this tab open until the status updates.
+        </section>
+      )}
+
+      <section className="info-grid">
+        <article className="card info-card">
+          <p className="section-kicker">How to use the app</p>
+          <h2>Four straightforward steps</h2>
+          <ol className="step-list">
+            {APP_STEPS.map((step, index) => (
+              <li key={step.title} className="step-item">
+                <span className="step-index">{String(index + 1).padStart(2, '0')}</span>
+                <div>
+                  <h3>{step.title}</h3>
+                  <p>{step.description}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </article>
+        <article className="card info-card">
+          <p className="section-kicker">What makes it safer</p>
+          <h2>Security details in plain language</h2>
+          <ul className="bullet-list">
+            {SAFETY_NOTES.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        </article>
+        <article className="card info-card">
+          <p className="section-kicker">Before you begin</p>
+          <h2>Best practices for sensitive secrets</h2>
+          <ul className="bullet-list">
+            {PREP_CHECKLIST.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </article>
+      </section>
+
+      {identity ? (
+        <div className="dashboard-grid">
+          <section className="card funding-panel" id="fund-vault">
+            <div className="section-heading">
+              <div>
+                <p className="section-kicker">Step 1</p>
+                <h2>Fund your vault</h2>
+                <p className="section-description">
+                  Send ICP to your personal deposit account below. Seed Vault uses that balance for encryption,
+                  decryption, and ledger fees.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadAccount}
+                disabled={isRefreshing || loading}
+                className={`${isRefreshing ? 'button-loading' : ''}`}
+              >
+                Refresh vault
+                {isRefreshing && <span className="loading-spinner" />}
+              </button>
+            </div>
+
+            <div className="mini-stat-grid">
+              <article className="mini-stat">
+                <span>Vault balance</span>
+                <strong>{accountDetails ? `${formatIcp(accountDetails.balance)} ICP` : 'Loading...'}</strong>
+              </article>
+              <article className="mini-stat">
+                <span>Canister cycles</span>
+                <strong>{canisterCycles.toLocaleString()}</strong>
+              </article>
+            </div>
+
+            <div className="instruction-list">
+              <p>1. Copy the deposit account ID.</p>
+              <p>2. Send ICP from your wallet or exchange account.</p>
+              <p>3. Return here and refresh if the balance does not update automatically.</p>
+            </div>
+
+            <div className="account-box">
+              <div>
+                <p className="field-label">Deposit account ID</p>
+                <p className="mono-block">{accountId || 'Computing your account ID...'}</p>
+              </div>
+              <button
+                type="button"
+                className={`copy-button ${copyStatus === 'Copied!' ? 'copied' : ''}`}
+                onClick={async () => {
+                  if (!isSecureContext) {
+                    setStatus('Copy is only available over HTTPS or localhost.');
+                    return;
+                  }
+                  if (!accountId) {
+                    setStatus('Account ID is still computing. Please try again.');
+                    return;
+                  }
+
+                  try {
+                    await navigator.clipboard.writeText(accountId);
+                    setCopyStatus('Copied!');
+                    setTimeout(() => setCopyStatus(''), 2000);
+                  } catch (_) {
+                    setStatus('Unable to copy the account ID right now. Please try again.');
+                  }
+                }}
+              >
+                {copyStatus || 'Copy account ID'}
+              </button>
+            </div>
+
+            <details className="info-details">
+              <summary>Pricing and balance notes</summary>
+              <div className="details-stack">
+                <p className="muted">A 0.0001 ICP ledger fee is reserved for each charge.</p>
+                <p className="muted">
+                  Estimated secure action cost: {estimatedCost ? `~${estimatedCost} ICP` : 'loading...'}
+                </p>
+                <p className="muted">
+                  Last pricing refresh:{' '}
+                  {estimateTimestamp ? new Date(estimateTimestamp).toLocaleString() : 'not yet updated'}
+                </p>
+                <p className="muted">
+                  Costs adjust with current ICP pricing, so it is normal for the estimate to change over time.
+                </p>
+                {usingFallbackPricing && (
+                  <p className="status warning">
+                    Live exchange data is temporarily unavailable. Refresh before paying if you want the newest
+                    estimate.
+                  </p>
+                )}
+              </div>
+            </details>
+
             {!isTransferOpen && (
               <button
+                type="button"
+                className="secondary-button"
                 onClick={() => {
                   setIsTransferOpen(true);
                   loadAccount();
                 }}
                 disabled={loading}
               >
-                Transfer
+                Withdraw unused ICP
               </button>
             )}
+
             {paymentPrompt && (
-              <div className="callout">
+              <div className="callout payment-callout">
                 <p>
                   {paymentPrompt.message || (
                     <>
-                      Please transfer at least <strong>{formatIcp(paymentPrompt.required)} ICP</strong> to
-                      the account above.
+                      Please transfer at least <strong>{formatIcp(paymentPrompt.required)} ICP</strong> to the
+                      deposit account above.
                     </>
                   )}
                 </p>
                 <p className="muted">Waiting for funds to arrive...</p>
                 <button
                   type="button"
+                  className="ghost-button"
                   onClick={() => {
                     setIsWaiting(false);
                     waitingRef.current = false;
@@ -1298,16 +1524,17 @@ function App() {
                   }}
                   disabled={!isWaiting}
                 >
-                  Cancel
+                  Cancel waiting
                 </button>
               </div>
             )}
+
             {isTransferOpen && (
               <div className="callout">
-                <h3>Transfer ICP</h3>
-                <form onSubmit={handleTransfer}>
+                <h3>Transfer ICP out of the vault</h3>
+                <form onSubmit={handleTransfer} className="vault-form">
                   <label>
-                    Recipient (Principal ID)
+                    Recipient principal ID
                     <input
                       required
                       value={recipient}
@@ -1324,15 +1551,16 @@ function App() {
                       min="0.00000001"
                       value={transferAmount}
                       onChange={(e) => setTransferAmount(e.target.value)}
-                      placeholder="0.1"
+                      placeholder="0.10000000"
                     />
                   </label>
-                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+                  <div className="action-row">
                     <button type="submit" disabled={loading || !recipient || !transferAmount}>
-                      Send
+                      Send ICP
                     </button>
                     <button
                       type="button"
+                      className="ghost-button"
                       onClick={() => {
                         setIsTransferOpen(false);
                         setRecipient('');
@@ -1349,39 +1577,50 @@ function App() {
             )}
           </section>
 
-          <section className="card">
-            <h2>Add a seed phrase or password</h2>
-            <form onSubmit={handleAddSeed}>
+          <section className="card composer-panel" id="save-secret">
+            <div className="section-heading">
+              <div>
+                <p className="section-kicker">Step 2</p>
+                <h2>Save a new secret</h2>
+                <p className="section-description">
+                  Add a clear label and the secret you want to protect. Passwords, passphrases, and recovery phrases can each be up to
+                  {` ${MAX_SEED_CHARS} `}
+                  characters, and you can attach one image up to 1 MB.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleAddSeed} className="vault-form">
               <label>
-                Seed name
+                Vault label
                 <input
                   required
                   maxLength={MAX_SEED_NAME_CHARS}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Ledger wallet"
+                  placeholder="Personal Ledger recovery"
                 />
-                <p className="muted">{name.length}/{MAX_SEED_NAME_CHARS} characters</p>
+                <p className="helper-copy">{name.length}/{MAX_SEED_NAME_CHARS} characters</p>
                 {name.length > MAX_SEED_NAME_CHARS && (
                   <p className="status error">Name exceeds {MAX_SEED_NAME_CHARS} characters.</p>
                 )}
               </label>
               <label>
-                Seed phrase or password
+                Secret, password, or recovery phrase
                 <textarea
                   required
                   maxLength={MAX_SEED_CHARS}
                   value={phrase}
                   onChange={(e) => setPhrase(e.target.value)}
-                  placeholder="Enter your seed phrase, passphrase, or password"
+                  placeholder="Enter a password, seed phrase, passphrase, or another sensitive secret"
                 />
-                <p className="muted">{phrase.length}/{MAX_SEED_CHARS} characters</p>
+                <p className="helper-copy">{phrase.length}/{MAX_SEED_CHARS} characters</p>
                 <p className="status warning">
-                  Avoid storing secrets on shared or untrusted devices. Decrypted data is only kept in memory briefly.
+                  Secrets are stored exactly as entered, so double-check capitalization, spaces, and symbols before saving.
                 </p>
               </label>
               <label>
-                Upload image (optional, max 1MB)
+                Optional image attachment (max 1 MB)
                 <input
                   type="file"
                   accept="image/*"
@@ -1408,58 +1647,100 @@ function App() {
                     reader.readAsArrayBuffer(file);
                   }}
                 />
-                {imagePreviewName && <p className="muted">Selected: {imagePreviewName}</p>}
+                {imagePreviewName && <p className="helper-copy">Selected image: {imagePreviewName}</p>}
               </label>
               <button
                 type="submit"
                 disabled={!name || !phrase || name.length > MAX_SEED_NAME_CHARS || isAddingSeed || loading}
                 className={isAddingSeed ? 'button-loading' : ''}
               >
-                Save encrypted seed
+                Encrypt and save
                 {isAddingSeed && <span className="loading-spinner" />}
               </button>
             </form>
-            {status && <p className="status">{status}</p>}
-            {showProcessingNotice && (
-              <div className="processing-notice" role="status">
-                Processing may take up to 45 seconds due to several backend transactions and secure key derivation on the blockchain.
-                Please wait...
-              </div>
-            )}
           </section>
 
-          <section className="card">
-            <h2>Your seeds</h2>
+          <section className="card vault-panel">
+            <div className="section-heading">
+              <div>
+                <p className="section-kicker">Step 3</p>
+                <h2>Your encrypted vault</h2>
+                <p className="section-description">
+                  Each label below is stored encrypted and stays hidden until you choose to reveal it.
+                </p>
+              </div>
+              <span className="meta-chip">{seedNames.length} item{seedNames.length === 1 ? '' : 's'}</span>
+            </div>
+
             {loading ? (
-              <p className="muted">Loading...</p>
+              <p className="muted">Loading your vault...</p>
             ) : seedNames.length === 0 ? (
-              <p className="muted">No seeds stored yet.</p>
+              <div className="empty-state">
+                <h3>Your vault is empty</h3>
+                <p>Save your first encrypted secret to see it here.</p>
+                <button type="button" onClick={() => scrollToSection('save-secret')}>
+                  Save your first secret
+                </button>
+              </div>
             ) : (
               <ul className="seed-list">
                 {seedNames.map((seedName) => (
-                  <li key={seedName}>
+                  <li key={seedName} className="vault-item">
                     <div className="seed-row">
-                      <div>
-                        <p className="seed-name">{sanitizeForHtml(seedName)}</p>
-                        {decryptedSeeds[seedName] && seedExpirations[seedName] > nowTs && (
-                          <>
-                            <p
-                              className="seed-phrase"
-                              dangerouslySetInnerHTML={{
-                                __html: hiddenSeeds[seedName]
-                                  ? '••••••••••••••••••••••••••'
-                                  : sanitizeForHtml(decryptedSeeds[seedName]),
-                              }}
-                            />
-                            {seedExpirations[seedName] > nowTs && (
-                              <p className="muted">
-                                Auto-encrypt in{' '}
-                                {`${Math.max(
-                                  0,
-                                  Math.floor((seedExpirations[seedName] - nowTs) / 1000),
-                                )}s`}
-                              </p>
+                      <div className="seed-body">
+                        <div className="seed-header">
+                          <div>
+                            <p className="seed-name">{seedName}</p>
+                            <div className="meta-row compact">
+                              <span className="meta-chip">Encrypted</span>
+                              {hasImages[seedName] && <span className="meta-chip">Image attached</span>}
+                              {decryptedSeeds[seedName] && seedExpirations[seedName] > nowTs && (
+                                <span className="meta-chip accent">Currently revealed</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="seed-actions">
+                            {!decryptedSeeds[seedName] && (
+                              <button
+                                type="button"
+                                onClick={() => decryptAllForSeed(seedName)}
+                                disabled={decryptingSeeds[seedName] || loading || deletingSeeds[seedName]}
+                                className={decryptingSeeds[seedName] ? 'button-loading' : ''}
+                              >
+                                {hasImages[seedName] ? 'Reveal secret & image' : 'Reveal secret'}
+                                {decryptingSeeds[seedName] && <span className="loading-spinner" />}
+                              </button>
                             )}
+                            {!hasImages[seedName] && (
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => setAddingImageFor(seedName)}
+                                disabled={loading}
+                              >
+                                Add image
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => deleteSeed(seedName)}
+                              disabled={decryptingSeeds[seedName] || deletingSeeds[seedName] || loading}
+                              className={`delete-button ${deletingSeeds[seedName] ? 'button-loading' : ''}`}
+                            >
+                              Delete
+                              {deletingSeeds[seedName] && <span className="loading-spinner" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        {decryptedSeeds[seedName] && seedExpirations[seedName] > nowTs ? (
+                          <div className="revealed-panel">
+                            <p className="seed-phrase">
+                              {hiddenSeeds[seedName] ? '••••••••••••••••••••••••••' : decryptedSeeds[seedName]}
+                            </p>
+                            <p className="helper-copy">
+                              Auto-clear in {Math.max(0, Math.floor((seedExpirations[seedName] - nowTs) / 1000))}s
+                            </p>
                             <div className="phrase-controls">
                               <button
                                 type="button"
@@ -1468,10 +1749,11 @@ function App() {
                                   setHiddenSeeds((prev) => ({ ...prev, [seedName]: !prev[seedName] }))
                                 }
                               >
-                                {hiddenSeeds[seedName] ? 'Reveal Seed' : 'Hide'}
+                                {hiddenSeeds[seedName] ? 'Reveal text' : 'Hide text'}
                               </button>
                               <button
                                 type="button"
+                                className="secondary-button"
                                 onClick={async () => {
                                   const togglingOn = !showEncrypted[seedName];
                                   if (togglingOn && !encryptedSnapshots[seedName]) {
@@ -1494,19 +1776,18 @@ function App() {
                                         }
                                       }
 
-                                    setEncryptedSnapshots((prev) => ({
-                                      ...prev,
-                                      [seedName]: {
-                                        seed: { cipher: seedCipherBase64, iv: seedIvBase64 },
-                                        image: imageSnapshot,
-                                      },
-                                    }));
-                                  } catch (error) {
-                                    console.error('Failed to fetch encrypted data:', error);
-                                    const message = error?.message || 'Unknown error';
-                                    setStatus(`Failed to fetch encrypted data: ${message}`);
-                                    return;
-                                  }
+                                      setEncryptedSnapshots((prev) => ({
+                                        ...prev,
+                                        [seedName]: {
+                                          seed: { cipher: seedCipherBase64, iv: seedIvBase64 },
+                                          image: imageSnapshot,
+                                        },
+                                      }));
+                                    } catch (error) {
+                                      const message = error?.message || 'Unknown error';
+                                      setStatus(`Failed to fetch encrypted data: ${message}`);
+                                      return;
+                                    }
                                   }
 
                                   setShowEncrypted((prev) => ({
@@ -1515,14 +1796,14 @@ function App() {
                                   }));
                                 }}
                               >
-                                {showEncrypted[seedName] ? 'Hide encrypted' : 'Show encrypted'}
+                                {showEncrypted[seedName] ? 'Hide ciphertext' : 'Show ciphertext'}
                               </button>
                               <button
                                 type="button"
                                 className={`copy-button ${copyStatuses[seedName] === 'Copied!' ? 'copied' : ''}`}
                                 onClick={async () => {
                                   if (hiddenSeeds[seedName]) {
-                                    setStatus('Reveal the seed phrase before copying.');
+                                    setStatus('Reveal the secret before copying.');
                                     return;
                                   }
 
@@ -1532,7 +1813,7 @@ function App() {
                                   }
 
                                   const confirmed = window.confirm(
-                                    'Warning: Copying exposes the seed phrase to your clipboard and other apps or extensions may read it. Only continue on a trusted device.',
+                                    'Warning: Copying exposes the revealed secret to your clipboard and other apps or extensions may read it. Only continue on a trusted device.',
                                   );
                                   if (!confirmed) {
                                     setStatus('Copy cancelled.');
@@ -1549,40 +1830,40 @@ function App() {
                                     setTimeout(() => {
                                       navigator.clipboard.writeText('').catch(() => {});
                                     }, 5000);
-                                  } catch (error) {
+                                  } catch (_) {
                                     setStatus('Failed to copy. Please try again.');
                                   }
                                 }}
                               >
-                                {copyStatuses[seedName] || 'Copy'}
+                                {copyStatuses[seedName] || 'Copy secret'}
                               </button>
                             </div>
                             {showEncrypted[seedName] && encryptedSnapshots[seedName] && (
                               <div className="encrypted-view">
                                 <p className="muted">
-                                  This seed phrase is encrypted with AES-GCM and stored on-chain. Only your
-                                  vetKey, derived via the Internet Computer&apos;s vetKD protocol, can decrypt it.
-                                  The cipher is the encrypted data and the IV is the initialization vector used
-                                  during encryption.
+                                  This section shows the encrypted payload that lives on chain. The readable secret
+                                  above still depends on your Internet Identity and vetKeys-derived decryption flow.
                                 </p>
                                 <p className="muted">Cipher (base64): {encryptedSnapshots[seedName].seed?.cipher}</p>
                                 <p className="muted">IV (base64): {encryptedSnapshots[seedName].seed?.iv}</p>
                                 {encryptedSnapshots[seedName].image && (
                                   <>
-                                    <p className="muted">Encrypted image data:</p>
-                                    <p className="muted">
-                                      Cipher (base64): {encryptedSnapshots[seedName].image.cipher}
-                                    </p>
-                                    <p className="muted">IV (base64): {encryptedSnapshots[seedName].image.iv}</p>
+                                    <p className="muted">Image cipher (base64): {encryptedSnapshots[seedName].image.cipher}</p>
+                                    <p className="muted">Image IV (base64): {encryptedSnapshots[seedName].image.iv}</p>
                                   </>
                                 )}
                               </div>
                             )}
-                          </>
+                          </div>
+                        ) : (
+                          <p className="vault-note">
+                            This item is safely encrypted and hidden. Reveal it only when you need to use it.
+                          </p>
                         )}
+
                         {decryptedImages[seedName] && !hiddenSeeds[seedName] && (
                           <div className="image-preview">
-                            <p className="muted">Decrypted image preview</p>
+                            <p className="helper-copy">Decrypted image preview</p>
                             <img
                               src={decryptedImages[seedName]}
                               alt={`Seed ${seedName} attachment`}
@@ -1591,39 +1872,11 @@ function App() {
                           </div>
                         )}
                       </div>
-                      <div className="seed-actions">
-                        {!decryptedSeeds[seedName] && (
-                          <button
-                            onClick={() => decryptAllForSeed(seedName)}
-                            disabled={decryptingSeeds[seedName] || loading || deletingSeeds[seedName]}
-                            className={decryptingSeeds[seedName] ? 'button-loading' : ''}
-                          >
-                            {hasImages[seedName] ? 'Decrypt seed & image' : 'Decrypt'}
-                            {decryptingSeeds[seedName] && <span className="loading-spinner" />}
-                          </button>
-                        )}
-                        {!hasImages[seedName] && (
-                          <button
-                            type="button"
-                            onClick={() => setAddingImageFor(seedName)}
-                            disabled={loading}
-                          >
-                            Add image
-                          </button>
-                        )}
-                        <button
-                          onClick={() => deleteSeed(seedName)}
-                          disabled={decryptingSeeds[seedName] || deletingSeeds[seedName] || loading}
-                          className={`delete-button ${deletingSeeds[seedName] ? 'button-loading' : ''}`}
-                        >
-                          Delete
-                          {deletingSeeds[seedName] && <span className="loading-spinner" />}
-                        </button>
-                      </div>
                     </div>
+
                     {addingImageFor === seedName && (
                       <div className="callout callout-inline">
-                        <p className="muted">Attach an image to "{seedName}" (max 1MB)</p>
+                        <p className="muted">Attach an image to "{seedName}" (max 1 MB)</p>
                         <input
                           type="file"
                           accept="image/*"
@@ -1647,12 +1900,13 @@ function App() {
                             reader.readAsArrayBuffer(file);
                           }}
                         />
-                        <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
+                        <div className="action-row">
                           <button type="button" onClick={() => addImageToSeed(seedName)} disabled={loading}>
                             Save image
                           </button>
                           <button
                             type="button"
+                            className="ghost-button"
                             onClick={() => {
                               setAddingImageFor(null);
                               setPendingImageFile(null);
@@ -1671,9 +1925,24 @@ function App() {
           </section>
         </div>
       ) : (
-        <section className="card callout">
-          <h2>Welcome</h2>
-          <p>Authenticate with Internet Identity to view and add encrypted seed phrases.</p>
+        <section className="card welcome-panel">
+          <div className="welcome-copy">
+            <p className="section-kicker">What new users will see</p>
+            <h2>A friendlier first run</h2>
+            <p>
+              After sign-in, the app explains where to send ICP, what each action costs, and how long revealed
+              secrets stay visible. You do not need a separate Seed Vault password because Internet Identity handles
+              authentication for you.
+            </p>
+          </div>
+          <div className="welcome-grid">
+            {GUEST_FEATURES.map((feature) => (
+              <article key={feature.title} className="preview-card">
+                <h3>{feature.title}</h3>
+                <p>{feature.description}</p>
+              </article>
+            ))}
+          </div>
         </section>
       )}
       {enlargedImage && (

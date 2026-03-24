@@ -896,7 +896,7 @@ persistent actor Self {
       return #err("Ciphertext cannot be empty");
     };
     if (cipherArr.size() > MAX_SEED_CIPHER_BYTES) {
-      return #err("Seed phrase too long. Limit is 420 characters.");
+      return #err("Secret is too long. Limit is 420 characters.");
     };
     switch (image_cipher, image_iv) {
       case (?imgCipher, ?imgIv) {
