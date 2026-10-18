@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AuthClient } from '@dfinity/auth-client';
-import { Principal } from '@dfinity/principal';
+import { Principal } from '@icp-sdk/core/principal';
 import CryptoJS from 'crypto-js';
-import { seed_vault_backend, createActor } from 'declarations/seed-vault-backend';
 import { DerivedPublicKey, EncryptedVetKey, TransportSecretKey } from '@dfinity/vetkeys';
+import { backendCanisterId, createAuthClient, createBackendActor, getIdentityProviderUrl } from './icp';
 
-const DFX_REPLICA_PORT = process.env.DFX_PORT || '4943';
 const LEDGER_FEE_E8S = 10_000;
 const MAX_SEED_CHARS = 420;
 const MAX_SEED_NAME_CHARS = 100;
@@ -102,15 +100,6 @@ function formatIcp(e8s) {
 
 function isLocalHostname(hostname = '') {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.localhost');
-}
-
-function getIdentityProviderUrl() {
-  const localInternetIdentity = process.env.CANISTER_ID_INTERNET_IDENTITY;
-  if (process.env.DFX_NETWORK === 'ic' || !localInternetIdentity) {
-    return 'https://id.ai';
-  }
-
-  return `http://${localInternetIdentity}.localhost:${DFX_REPLICA_PORT}`;
 }
 
 function truncateMiddle(value, visibleChars = 8) {
@@ -327,11 +316,20 @@ function App() {
     const { protocol, hostname } = window.location;
     return protocol === 'https:' || isLocalHostname(hostname);
   }, []);
+  const isLocalEnvironment = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return isLocalHostname(window.location.hostname);
+  }, []);
   const statusTone = useMemo(() => getStatusTone(status), [status]);
   const identityProviderUrl = useMemo(() => getIdentityProviderUrl(), []);
   const identityProviderLabel = identityProviderUrl.includes('localhost')
     ? 'Local Internet Identity'
     : 'Internet Identity';
+  const pricingNote = isLocalEnvironment
+    ? 'Local development uses a conservative estimate because the replica cannot query the mainnet XRC canister.'
+    : usingFallbackPricing
+      ? 'Showing a fallback estimate until live pricing returns.'
+      : 'Estimate updates from current pricing data.';
   const overviewCards = useMemo(
     () => [
       {
@@ -341,8 +339,8 @@ function App() {
       },
       {
         label: 'Typical secure action',
-        value: estimatedCost ? `~${estimatedCost} ICP` : 'Live rate loading',
-        note: usingFallbackPricing ? 'Showing a fallback estimate until live pricing returns.' : 'Estimate updates from current pricing data.',
+        value: estimatedCost ? `~${estimatedCost} ICP` : isLocalEnvironment ? 'Local estimate loading' : 'Live rate loading',
+        note: pricingNote,
       },
       {
         label: 'Auto-clear timer',
@@ -355,8 +353,18 @@ function App() {
         note: identity ? 'Labels are visible only after you authenticate.' : 'Your vault list appears after sign-in.',
       },
     ],
-    [accountDetails, estimatedCost, identity, seedNames.length, usingFallbackPricing],
+    [accountDetails, estimatedCost, identity, isLocalEnvironment, pricingNote, seedNames.length],
   );
+
+  function pricingEstimateSuffix(fallback) {
+    if (!fallback) {
+      return '';
+    }
+
+    return isLocalEnvironment
+      ? ' (Using the local development pricing estimate.)'
+      : ' (Using fallback exchange rate estimate.)';
+  }
 
   useEffect(() => {
     if (typeof navigator !== 'undefined') {
@@ -364,7 +372,7 @@ function App() {
       setIsSafari(/safari/i.test(ua) && !/chrome|crios|android/i.test(ua));
     }
 
-    AuthClient.create({ idleOptions: { disableIdle: true } })
+    createAuthClient()
       .then(async (client) => {
         authClientRef.current = client;
         setAuthReady(true);
@@ -378,11 +386,16 @@ function App() {
   }, []);
 
   const backendActor = useMemo(() => {
-    if (!identity) return seed_vault_backend;
-    return createActor(process.env.CANISTER_ID_SEED_VAULT_BACKEND, {
-      agentOptions: { identity },
-    });
+    return createBackendActor(identity);
   }, [identity]);
+
+  useEffect(() => {
+    if (!backendCanisterId) {
+      setStatus(
+        'Backend canister environment is missing. Run `icp deploy` first, or start the Vite dev server after deploying `seed-vault-backend`.',
+      );
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -393,11 +406,23 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (identity) {
+    if (identity && backendActor) {
       loadAccount();
       loadSeeds();
     }
   }, [identity, backendActor]);
+
+  useEffect(() => {
+    if (!identity || !backendActor) return undefined;
+
+    const intervalId = setInterval(() => {
+      if (!waitingRef.current && !loading) {
+        loadAccount();
+      }
+    }, 60000);
+
+    return () => clearInterval(intervalId);
+  }, [identity, backendActor, loading]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !principalText) {
@@ -526,8 +551,12 @@ function App() {
       setStatus('Login requires HTTPS or localhost to enable WebAuthn. Please reopen the app over HTTPS.');
       return;
     }
+    if (!backendCanisterId) {
+      setStatus('Run `icp deploy` before signing in so the frontend can discover the backend canister.');
+      return;
+    }
 
-    const client = authClientRef.current || (await AuthClient.create({ idleOptions: { disableIdle: true } }));
+    const client = authClientRef.current || (await createAuthClient());
     authClientRef.current = client;
 
     const loginOptions = {
@@ -552,7 +581,7 @@ function App() {
 
   async function logout() {
     if (!authClientRef.current) {
-      authClientRef.current = await AuthClient.create({ idleOptions: { disableIdle: true } });
+      authClientRef.current = await createAuthClient();
     }
     await authClientRef.current.logout();
     if (typeof window !== 'undefined' && principalText) {
@@ -607,6 +636,18 @@ function App() {
       }
 
       try {
+        let pricingSnapshot = null;
+        try {
+          if (!isLocalEnvironment && backendActor.refresh_pricing) {
+            pricingSnapshot = await backendActor.refresh_pricing();
+          } else {
+            pricingSnapshot = backendActor.pricing_status ? await backendActor.pricing_status() : null;
+          }
+        } catch (error) {
+          console.error('pricing refresh failed', error);
+          hadError = true;
+        }
+
       const [encryptEstimate, decryptEstimate, deriveEstimate] = await Promise.all([
         estimateCost('encrypt', 1),
         estimateCost('decrypt', 1),
@@ -616,14 +657,6 @@ function App() {
           encryptEstimate.fallback_used || decryptEstimate.fallback_used || deriveEstimate.fallback_used;
         const costE8s = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
         setEstimatedCost(formatIcp(costE8s));
-
-        let pricingSnapshot = null;
-        try {
-          pricingSnapshot = backendActor.pricing_status ? await backendActor.pricing_status() : null;
-        } catch (error) {
-          console.error('pricing_status failed', error);
-          hadError = true;
-        }
 
         const refreshedAtNs = pricingSnapshot?.last_refresh_nanoseconds;
         let refreshedAt;
@@ -639,7 +672,7 @@ function App() {
         setEstimateTimestamp(refreshedAt);
         const usedFallback = Boolean(fallback || pricingSnapshot?.fallback_used);
         setUsingFallbackPricing(usedFallback);
-        if (usedFallback) {
+        if (usedFallback && !isLocalEnvironment) {
           setStatus(
             'Using fallback pricing. Costs may shift once live rates are available—refresh before paying.',
           );
@@ -903,9 +936,9 @@ function App() {
       const required = Number(decryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
       const imageMention = hasImage ? ' and attached image' : '';
       const confirmed = window.confirm(
-        `Decrypting "${normalizedName}"${imageMention} will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${
-          fallback ? ' (Using fallback exchange rate estimate.)' : ''
-        } Continue?\n\nWarning: Decrypt only on trusted devices. Seed data will Auto-encrypt and clear after 5 minutes.`,
+        `Decrypting "${normalizedName}"${imageMention} will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${pricingEstimateSuffix(
+          fallback,
+        )} Continue?\n\nWarning: Decrypt only on trusted devices. Seed data will Auto-encrypt and clear after 5 minutes.`,
       );
       if (!confirmed) {
         setDecryptingSeeds((prev) => ({ ...prev, [seedName]: false }));
@@ -1026,9 +1059,9 @@ function App() {
     const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
     const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
     const confirmed = window.confirm(
-      `Encrypting an image for "${normalizedName}" will cost ~${formatIcp(required)} ICP (including ledger fee).${
-        fallback ? ' (Using fallback exchange rate estimate.)' : ''
-      } Continue?`,
+      `Encrypting an image for "${normalizedName}" will cost ~${formatIcp(required)} ICP (including ledger fee).${pricingEstimateSuffix(
+        fallback,
+      )} Continue?`,
     );
     if (!confirmed) return;
 
@@ -1158,9 +1191,9 @@ function App() {
       const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
       const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
       const confirmed = window.confirm(
-        `Saving "${trimmedName}" will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${
-          fallback ? ' (Using fallback exchange rate estimate.)' : ''
-        } Continue?`,
+        `Saving "${trimmedName}" will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${pricingEstimateSuffix(
+          fallback,
+        )} Continue?`,
       );
       if (!confirmed) {
         setIsAddingSeed(false);
@@ -1177,12 +1210,15 @@ function App() {
       setStatus(`Encrypting and saving "${trimmedName}"...`);
       const key = await deriveSymmetricKey(trimmedName);
       const { cipher, iv } = await encrypt(secretText, key);
-      let imageCipherOpt = [];
-      let imageIvOpt = [];
+      // bindgen expects optional blobs as `null` or a raw Uint8Array. The old
+      // dfx shape (`[]` / `[value]`) causes the backend to treat "no image" as
+      // "empty image provided", which rejects the save.
+      let imageCipherOpt = null;
+      let imageIvOpt = null;
       if (imageFile) {
         const { cipher: imgCipher, iv: imgIv } = await encrypt(imageFile, key);
-        imageCipherOpt = [imgCipher];
-        imageIvOpt = [imgIv];
+        imageCipherOpt = imgCipher;
+        imageIvOpt = imgIv;
       }
       const result = await backendActor.add_seed(trimmedName, cipher, iv, imageCipherOpt, imageIvOpt);
       if ('err' in result) {
@@ -1208,7 +1244,12 @@ function App() {
 
       backendActor.convert_collected_icp?.().catch(() => {});
     } catch (error) {
-      setStatus('Failed to save secret. Please try again.');
+      const message = error?.message || 'Failed to save secret. Please try again.';
+      if (message.toLowerCase().includes('rate limit')) {
+        setStatus(`${message} Please wait a minute and try again.`);
+      } else {
+        setStatus(message);
+      }
     } finally {
       setIsAddingSeed(false);
       setLoading(false);
@@ -1480,9 +1521,10 @@ function App() {
                   Costs adjust with current ICP pricing, so it is normal for the estimate to change over time.
                 </p>
                 {usingFallbackPricing && (
-                  <p className="status warning">
-                    Live exchange data is temporarily unavailable. Refresh before paying if you want the newest
-                    estimate.
+                  <p className={isLocalEnvironment ? 'status' : 'status warning'}>
+                    {isLocalEnvironment
+                      ? 'Local development uses a conservative estimate because the local replica cannot query the mainnet XRC canister.'
+                      : 'Live exchange data is temporarily unavailable. Refresh before paying if you want the newest estimate.'}
                   </p>
                 )}
               </div>

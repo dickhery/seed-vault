@@ -346,10 +346,10 @@ persistent actor Self {
     Blob.fromArray(padded)
   };
 
-  private func refreshXdrRate() : async { rate : Nat; fallback_used : Bool } {
+  private func refreshXdrRate(force : Bool) : async { rate : Nat; fallback_used : Bool } {
     let now = Time.now();
 
-    if (last_xdr_per_icp_rate != 0) {
+    if (not force and last_xdr_per_icp_rate != 0) {
       let sinceLast = now - last_xdr_refresh_ns;
 
       if (not last_pricing_fallback_used and sinceLast < PRICING_REFRESH_INTERVAL_NS) {
@@ -483,7 +483,7 @@ persistent actor Self {
       return { icp_e8s = 0; fallback_used = false };
     };
 
-    let { rate; fallback_used } = await refreshXdrRate();
+    let { rate; fallback_used } = await refreshXdrRate(false);
     let numerator : Nat = cycles * 100_000;
     let baseCost = numerator / rate;
     // Add a ~5% buffer to account for execution and rounding without meaningfully
@@ -773,16 +773,11 @@ persistent actor Self {
     };
   };
 
-  private func estimateCostInternal(operation : Text, count : Nat, caller : Principal) : async {
+  private func estimateCostInternal(operation : Text, count : Nat, _caller : Principal) : async {
     cycles : Nat;
     icp_e8s : Nat;
     fallback_used : Bool;
   } {
-    switch (checkRateLimit(caller)) {
-      case (#err(_)) { return { cycles = 0; icp_e8s = 0; fallback_used = true } };
-      case (#ok(())) {};
-    };
-
     let cycles = operationCycles(operation, count);
     let { icp_e8s; fallback_used } = await cyclesToIcp(cycles);
     var capped = icp_e8s;
@@ -812,6 +807,19 @@ persistent actor Self {
     fallback_used : Bool;
   } {
     await estimateCostInternal(args.operation, args.count, caller);
+  };
+
+  public shared func refresh_pricing() : async {
+    last_rate : Nat;
+    last_refresh_nanoseconds : Int;
+    fallback_used : Bool;
+  } {
+    let { rate; fallback_used } = await refreshXdrRate(true);
+    {
+      last_rate = rate;
+      last_refresh_nanoseconds = last_xdr_refresh_ns;
+      fallback_used = fallback_used;
+    }
   };
 
   public query ({ caller }) func seed_count() : async Nat {

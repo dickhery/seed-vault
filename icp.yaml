@@ -1,0 +1,22 @@
+canisters:
+  - name: seed-vault-backend
+    recipe:
+      type: "@dfinity/motoko@v4.1.0"
+      configuration:
+        main: src/seed-vault-backend/main.mo
+        candid: src/seed-vault-backend/seed_vault_backend.did
+
+  - name: seed-vault-frontend
+    recipe:
+      type: "@dfinity/asset-canister@v2.1.0"
+      configuration:
+        version: 0.30.2
+        dir: src/seed-vault-frontend/dist
+        build:
+          - npm install
+          - npm run build --workspace seed-vault-frontend
+
+networks:
+  - name: local
+    mode: managed
+    ii: true

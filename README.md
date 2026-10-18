@@ -105,8 +105,9 @@ Pricing ensures the backend canister always has cycles for operations. It's "dyn
 ## Getting Started
 
 ### Prerequisites
-- Node.js (v16+)
-- dfx (ICP SDK): Install via `sh -ci "$(curl -fsSL https://internetcomputer.org/install.sh)"`
+- Node.js (v22+)
+- `icp` CLI / `icp-cli`: Install via `npm install -g @icp-sdk/icp-cli @icp-sdk/ic-wasm`
+- `ic-mops`: Install via `npm install -g ic-mops`
 - Git
 - ICP wallet/account for funding deployments
 
@@ -121,52 +122,59 @@ If you want to run your own instance (e.g., for customization or privacy):
    ```
    npm install
    ```
-3. Deploy to ICP mainnet:
+3. (Optional but recommended) verify the CLI versions:
    ```
-   dfx deploy --network ic
+   icp --version
+   ic-wasm --version
+   mops --version
+   ```
+4. Deploy to ICP mainnet:
+   ```
+   icp deploy -e ic
    ```
    - This deploys backend and frontend canisters.
    - Note: In `src/seed-vault-backend/main.mo`, switch vetKD key to `"key_1"` for production (uses production master key). Use `"test_key_1"` for cheaper testing.
-   - Access the app at `https://<frontend-canister-id>.icp0.io` (from dfx output).
+   - Existing production canister IDs are tracked in `.icp/data/mappings/ic.ids.json`.
+   - Access the app at `https://<frontend-canister-id>.icp0.io`.
 
 ### Running Locally
-> **Note**: dfx reuses canister IDs from `canister_ids.json`. Deploy with the same network flag to update.
+1. Start the local network:
+   ```
+   icp network start -d
+   ```
+2. Deploy the project:
+   ```
+   icp deploy
+   ```
+   - `ii: true` is enabled in `icp.yaml`, so local Internet Identity is started automatically.
+3. Open the deployed frontend:
+   ```
+   http://<seed-vault-frontend-canister-id>.localhost:8000/
+   ```
+4. For frontend hot reload, deploy only the backend and then run Vite:
+   ```
+   icp deploy seed-vault-backend
+   npm start --workspace seed-vault-frontend
+   ```
+   - The dev server runs at `http://localhost:3000`.
+   - It reads the backend canister ID and local root key from `icp` and simulates the `ic_env` cookie automatically.
 
-1. Start the replica:
-   ```
-   dfx start --clean --background
-   ```
-2. (Optional) Deploy local Internet Identity:
-   ```
-   dfx deploy internet_identity --argument '(null)'
-   export CANISTER_ID_INTERNET_IDENTITY=$(dfx canister id internet_identity)
-   ```
-3. Deploy canisters:
-   ```
-   dfx deploy
-   ```
-- App at `http://localhost:4943?canisterId={asset_canister_id}`.
-- For frontend dev: `npm start` (http://localhost:3000, proxies to replica).
-
-Generate Candid after backend changes:
+Generate frontend bindings after backend interface changes:
 ```
-npm run generate
+npm run generate --workspace seed-vault-frontend
 ```
 
 ### vetKD Local Setup
 - Uses management canister (`aaaaa-aa`) directly.
-- Local key: `"dfx_test_key"` (in `main.mo`).
-- For mainnet: Switch to `"test_key_1"` or `"key_1"` and attach cycles for vetKD calls.
+- The committed backend currently uses `"key_1"` in `main.mo`.
+- For cheaper testing, switch to `"test_key_1"` and redeploy.
 
 ### Internet Identity Usage
-- **Mainnet**: Frontend uses official II at `https://id.ai` (when `DFX_NETWORK=ic`).
-- **Local**: Deploy local II and set `CANISTER_ID_INTERNET_IDENTITY`.
+- **Mainnet**: Frontend uses official II at `https://id.ai`.
+- **Local**: Frontend uses the well-known local II canister URL `http://rdmx6-jaaaa-aaaaa-aaadq-cai.localhost:8000`.
 
 ### Note on Frontend Environment Variables
-If hosting without dfx:
-- Set `DFX_NETWORK=ic` in Webpack.
-- Override `process.env.DFX_NETWORK` in declarations.
-- Or customize `createActor`.
+If hosting outside the asset canister, the frontend now expects the `ic_env` cookie pattern used by `icp` and the Vite dev server.
 
 ## Contributing
 Fork, change, PR. Ensure tests pass and ad script in `index.html` (checked by `check-ad-script.cjs`).

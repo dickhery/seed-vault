@@ -7,14 +7,15 @@
 .DS_Store
 **/.DS_Store
 
-# dfx temporary files
+# icp-cli temporary files
+.icp/cache/
+.mops/
+
+# legacy local dfx artifacts
 .dfx/
 
 # generated files
-**/declarations/
-!src/declarations/
-!src/declarations/seed-vault-backend/
-!src/declarations/seed-vault-backend/index.js
+**/src/bindings/
 
 # rust
 target/
