@@ -1,5 +1,9 @@
 canisters:
   - name: seed-vault-backend
+    settings:
+      compute_allocation: 0
+      memory_allocation: 0
+      freezing_threshold: 7776000
     recipe:
       type: "@dfinity/motoko@v4.1.0"
       configuration:
@@ -7,13 +11,16 @@ canisters:
         candid: src/seed-vault-backend/seed_vault_backend.did
 
   - name: seed-vault-frontend
+    settings:
+      compute_allocation: 0
+      memory_allocation: 0
     recipe:
-      type: "@dfinity/asset-canister@v2.1.0"
+      type: "@dfinity/asset-canister@v2.2.1"
       configuration:
         version: 0.30.2
         dir: src/seed-vault-frontend/dist
         build:
-          - npm install
+          - npm ci --ignore-scripts
           - npm run build --workspace seed-vault-frontend
 
 networks:

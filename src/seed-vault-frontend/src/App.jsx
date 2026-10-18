@@ -1,65 +1,71 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Principal } from '@icp-sdk/core/principal';
-import CryptoJS from 'crypto-js';
-import { DerivedPublicKey, EncryptedVetKey, TransportSecretKey } from '@dfinity/vetkeys';
-import { backendCanisterId, createAuthClient, createBackendActor, getIdentityProviderUrl } from './icp';
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Principal } from "@icp-sdk/core/principal";
+import CryptoJS from "crypto-js";
+import {
+  DerivedPublicKey,
+  EncryptedVetKey,
+  TransportSecretKey,
+} from "@icp-sdk/vetkeys";
+import {
+  keyFromVetKey,
+  encryptVault,
+  decryptVault,
+  decryptLegacy,
+  isCurrentCipher,
+  purgeLegacyPlaintext,
+} from "./vault-crypto";
+import {
+  backendCanisterId,
+  createAuthClient,
+  createBackendActor,
+  getIdentityProviderUrl,
+} from "./icp";
 
 const LEDGER_FEE_E8S = 10_000;
 const MAX_SEED_CHARS = 420;
 const MAX_SEED_NAME_CHARS = 100;
 const SEED_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]*[A-Za-z0-9])?$/u;
-const SEED_TTL_MS = 5 * 60 * 1000;
+const SEED_TTL_MS = 60 * 1000;
 const APP_STEPS = [
   {
-    title: 'Sign in with Internet Identity',
-    description: 'Use Internet Identity to open your private vault without creating a username or password.',
+    title: "Sign in with Internet Identity",
+    description:
+      "Use Internet Identity to open your private vault without creating a username or password.",
   },
   {
-    title: 'Fund your personal vault account',
-    description: 'Copy the generated account ID, send ICP to it, and the app will use that balance for secure actions.',
+    title: "Fund your personal vault account",
+    description:
+      "Copy the generated account ID, send ICP to it, and the app will use that balance for secure actions.",
   },
   {
-    title: 'Save an encrypted secret',
-    description: 'Your password, recovery phrase, or other secret is encrypted in the browser before the ciphertext is stored on chain.',
+    title: "Save an encrypted secret",
+    description:
+      "Your password, recovery phrase, or other secret is encrypted in the browser before the ciphertext is stored on chain.",
   },
   {
-    title: 'Reveal only when you need it',
-    description: 'Decryption happens client-side, and the revealed value auto-clears after five minutes for safety.',
+    title: "Reveal only when you need it",
+    description:
+      "Decryption happens client-side, and the revealed value auto-clears after 60 seconds for safety.",
   },
 ];
 const SAFETY_NOTES = [
-  'Plaintext is encrypted before it is sent to the canister.',
-  'Seed names are visible only after you authenticate with your own Internet Identity.',
-  'Every decrypt action requires a fresh vetKeys derivation tied to your identity and item name.',
-  'Use trusted devices only. The app helps, but browser extensions and shared machines can still be risky.',
+  "Plaintext is encrypted before it is sent to the canister.",
+  "Seed names are visible only after you authenticate with your own Internet Identity.",
+  "Revealed secrets stay in memory only and clear after 60 seconds or when you leave the tab.",
+  "Use trusted devices only. The app helps, but browser extensions and shared machines can still be risky.",
 ];
 const PREP_CHECKLIST = [
-  'Keep an offline backup for any critical wallet recovery phrase.',
-  'Start with a small ICP deposit so you can test the workflow comfortably.',
-  'Use a clear label so you can recognize the right secret without revealing it.',
-  'Only reveal or copy secrets when you are ready to use them immediately.',
+  "Keep an offline backup for any critical wallet recovery phrase.",
+  "Start with a small ICP deposit so you can test the workflow comfortably.",
+  "Use a clear label so you can recognize the right secret without revealing it.",
+  "Only reveal or copy secrets when you are ready to use them immediately.",
 ];
-const GUEST_FEATURES = [
-  {
-    title: 'Simple by design',
-    description: 'The app guides you through sign-in, funding, saving, and revealing in a clear step-by-step flow.',
-  },
-  {
-    title: 'Built for privacy',
-    description: 'Seed Vault stores encrypted ciphertext on chain, while the readable secret stays in your browser for a short time only.',
-  },
-  {
-    title: 'Easy to audit',
-    description: 'The code is open source, so anyone can inspect how the vault works or deploy their own version.',
-  },
-];
-
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let c = i;
     for (let j = 0; j < 8; j += 1) {
-      c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
     table[i] = c >>> 0;
   }
@@ -68,8 +74,8 @@ const CRC32_TABLE = (() => {
 
 function toHex(bytes = []) {
   return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 function wordArrayToUint8(wordArray) {
@@ -83,9 +89,9 @@ function wordArrayToUint8(wordArray) {
 }
 
 function bytesToBase64(bytes) {
-  if (!bytes) return '';
+  if (!bytes) return "";
   const uint8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let binary = '';
+  let binary = "";
   const chunkSize = 1024;
   for (let i = 0; i < uint8.length; i += chunkSize) {
     const chunk = uint8.subarray(i, i + chunkSize);
@@ -98,8 +104,12 @@ function formatIcp(e8s) {
   return (Number(e8s) / 1e8).toFixed(6);
 }
 
-function isLocalHostname(hostname = '') {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.localhost');
+function isLocalHostname(hostname = "") {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname.endsWith(".localhost")
+  );
 }
 
 function truncateMiddle(value, visibleChars = 8) {
@@ -110,47 +120,49 @@ function truncateMiddle(value, visibleChars = 8) {
   return `${value.slice(0, visibleChars)}...${value.slice(-visibleChars)}`;
 }
 
-function getStatusTone(message = '') {
+function getStatusTone(message = "") {
   const lower = message.toLowerCase();
   if (
-    lower.includes('failed') ||
-    lower.includes('unable') ||
-    lower.includes('invalid') ||
-    lower.includes('insufficient') ||
-    lower.includes('error') ||
-    lower.includes('timeout')
+    lower.includes("failed") ||
+    lower.includes("unable") ||
+    lower.includes("invalid") ||
+    lower.includes("insufficient") ||
+    lower.includes("error") ||
+    lower.includes("timeout")
   ) {
-    return 'error';
+    return "error";
   }
 
   if (
-    lower.includes('warning') ||
-    lower.includes('fallback') ||
-    lower.includes('cancelled') ||
-    lower.includes('logged out') ||
-    lower.includes('overpayment')
+    lower.includes("warning") ||
+    lower.includes("fallback") ||
+    lower.includes("cancelled") ||
+    lower.includes("logged out") ||
+    lower.includes("overpayment")
   ) {
-    return 'warning';
+    return "warning";
   }
 
   if (
-    lower.includes('saved') ||
-    lower.includes('successful') ||
-    lower.includes('decrypted') ||
-    lower.includes('uploaded') ||
-    lower.includes('deleted') ||
-    lower.includes('payment received') ||
-    lower.includes('proceeding')
+    lower.includes("saved") ||
+    lower.includes("successful") ||
+    lower.includes("decrypted") ||
+    lower.includes("uploaded") ||
+    lower.includes("deleted") ||
+    lower.includes("payment received") ||
+    lower.includes("proceeding")
   ) {
-    return 'success';
+    return "success";
   }
 
-  return 'info';
+  return "info";
 }
 
 function scrollToSection(id) {
-  if (typeof document === 'undefined') return;
-  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (typeof document === "undefined") return;
+  document
+    .getElementById(id)
+    ?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function computeAccountId(canisterPrincipal, subaccountBytes) {
@@ -162,8 +174,10 @@ async function computeAccountId(canisterPrincipal, subaccountBytes) {
     sub.set(provided.subarray(0, Math.min(provided.length, 32)));
   }
 
-  const domainBuffer = new TextEncoder().encode('account-id');
-  const data = new Uint8Array(1 + domainBuffer.length + ownerBytes.length + sub.length);
+  const domainBuffer = new TextEncoder().encode("account-id");
+  const data = new Uint8Array(
+    1 + domainBuffer.length + ownerBytes.length + sub.length,
+  );
   data[0] = 0x0a;
   data.set(domainBuffer, 1);
   data.set(ownerBytes, 1 + domainBuffer.length);
@@ -171,10 +185,10 @@ async function computeAccountId(canisterPrincipal, subaccountBytes) {
 
   let hashBytes;
   try {
-    if (typeof crypto === 'undefined' || !crypto.subtle) {
-      throw new Error('WebCrypto unavailable');
+    if (typeof crypto === "undefined" || !crypto.subtle) {
+      throw new Error("WebCrypto unavailable");
     }
-    const hashBuffer = await crypto.subtle.digest('SHA-224', data);
+    const hashBuffer = await crypto.subtle.digest("SHA-224", data);
     hashBytes = new Uint8Array(hashBuffer);
   } catch (error) {
     // Fallback for environments where SHA-224 is unsupported by WebCrypto.
@@ -212,15 +226,19 @@ function isValidPrincipal(text) {
 function validateSeedNameClient(rawName) {
   const normalized = rawName.trim();
   if (!normalized) {
-    return { ok: false, error: 'Seed name is required.' };
+    return { ok: false, error: "Seed name is required." };
   }
   if (normalized.length > MAX_SEED_NAME_CHARS) {
-    return { ok: false, error: `Seed name is too long. Limit is ${MAX_SEED_NAME_CHARS} characters.` };
+    return {
+      ok: false,
+      error: `Seed name is too long. Limit is ${MAX_SEED_NAME_CHARS} characters.`,
+    };
   }
   if (!SEED_NAME_PATTERN.test(normalized)) {
     return {
       ok: false,
-      error: 'Seed name can only include letters, numbers, spaces, hyphens, and underscores, and cannot start or end with hyphens/underscores.',
+      error:
+        "Seed name can only include letters, numbers, spaces, hyphens, and underscores, and cannot start or end with hyphens/underscores.",
     };
   }
   return { ok: true, value: normalized };
@@ -228,72 +246,170 @@ function validateSeedNameClient(rawName) {
 
 function validateSecretClient(rawSecret) {
   if (!rawSecret.trim()) {
-    return { ok: false, error: 'Secret is required.' };
+    return { ok: false, error: "Secret is required." };
   }
   if (rawSecret.length > MAX_SEED_CHARS) {
-    return { ok: false, error: `Secret is too long. Limit is ${MAX_SEED_CHARS} characters.` };
+    return {
+      ok: false,
+      error: `Secret is too long. Limit is ${MAX_SEED_CHARS} characters.`,
+    };
   }
   return { ok: true, value: rawSecret };
 }
 
 function getPrincipalText(identity) {
   try {
-    return identity?.getPrincipal?.().toText() || '';
+    return identity?.getPrincipal?.().toText() || "";
   } catch (_) {
-    return '';
+    return "";
   }
 }
 
-function seedStorageKey(principalText, seedName) {
-  return `seed_${principalText}_${seedName}`;
+function VaultIcon({ type = "lock", size = 20 }) {
+  const paths = {
+    lock: (
+      <>
+        <rect x="5" y="10" width="14" height="11" rx="3" />
+        <path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3" />
+      </>
+    ),
+    shield: (
+      <>
+        <path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z" />
+        <path d="m8 12 3 3 5-6" />
+      </>
+    ),
+    key: (
+      <>
+        <circle cx="8" cy="9" r="5" />
+        <path d="m12 13 8 8m-3-3 3-3m-6 0 3-3" />
+      </>
+    ),
+    arrow: (
+      <>
+        <path d="M4 12h16m-6-6 6 6-6 6" />
+      </>
+    ),
+    grid: (
+      <>
+        <rect x="3" y="3" width="7" height="7" rx="1" />
+        <rect x="14" y="3" width="7" height="7" rx="1" />
+        <rect x="3" y="14" width="7" height="7" rx="1" />
+        <rect x="14" y="14" width="7" height="7" rx="1" />
+      </>
+    ),
+  };
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {paths[type] || paths.lock}
+    </svg>
+  );
+}
+
+function VaultIllustration() {
+  return (
+    <div className="vault-scene" aria-hidden="true">
+      <div className="orbit orbit-one" />
+      <div className="orbit orbit-two" />
+      <div className="vault-machine">
+        <span className="rivet rivet-tl" />
+        <span className="rivet rivet-tr" />
+        <span className="rivet rivet-bl" />
+        <span className="rivet rivet-br" />
+        <div className="vault-door">
+          <div className="vault-dial">
+            <div className="dial-inner">
+              <VaultIcon type="shield" size={50} />
+            </div>
+            <span className="dial-mark mark-one" />
+            <span className="dial-mark mark-two" />
+            <span className="dial-mark mark-three" />
+          </div>
+          <span className="hinge hinge-top" />
+          <span className="hinge hinge-bottom" />
+          <span className="vault-engraving">SEED VAULT · PRIVATE RESERVE</span>
+        </div>
+      </div>
+      <div className="vault-seal">
+        <span className="live-dot" />
+        <VaultIcon type="lock" size={14} /> CLIENT-SIDE ENCRYPTION
+      </div>
+      <span className="scene-coordinate">PERSONAL STORAGE / AES-256</span>
+    </div>
+  );
 }
 
 function App() {
   const [identity, setIdentity] = useState(null);
   const [seedNames, setSeedNames] = useState([]);
-  const [decryptedSeeds, setDecryptedSeeds] = useState({});
-  const [name, setName] = useState('');
-  const [phrase, setPhrase] = useState('');
-  const [status, setStatus] = useState('');
+  const [decryptedSeeds, setDecryptedSeeds] = useState(() =>
+    Object.create(null),
+  );
+  const [name, setName] = useState("");
+  const [phrase, setPhrase] = useState("");
+  const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(false);
   const [accountDetails, setAccountDetails] = useState(null);
   const [canisterCycles, setCanisterCycles] = useState(0);
   const [paymentPrompt, setPaymentPrompt] = useState(null);
   const [isAddingSeed, setIsAddingSeed] = useState(false);
-  const [decryptingSeeds, setDecryptingSeeds] = useState({});
-  const [deletingSeeds, setDeletingSeeds] = useState({});
+  const [decryptingSeeds, setDecryptingSeeds] = useState(() =>
+    Object.create(null),
+  );
+  const [deletingSeeds, setDeletingSeeds] = useState(() => Object.create(null));
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [copyStatus, setCopyStatus] = useState('');
+  const [copyStatus, setCopyStatus] = useState("");
   const [estimatedCost, setEstimatedCost] = useState(null);
-  const [copyStatuses, setCopyStatuses] = useState({});
+  const [copyStatuses, setCopyStatuses] = useState(() => Object.create(null));
   const [isTransferOpen, setIsTransferOpen] = useState(false);
-  const [recipient, setRecipient] = useState('');
-  const [transferAmount, setTransferAmount] = useState('');
-  const [hiddenSeeds, setHiddenSeeds] = useState({});
+  const [recipient, setRecipient] = useState("");
+  const [transferAmount, setTransferAmount] = useState("");
+  const [hiddenSeeds, setHiddenSeeds] = useState(() => Object.create(null));
   const [estimateTimestamp, setEstimateTimestamp] = useState(null);
   const [isWaiting, setIsWaiting] = useState(false);
   const [usingFallbackPricing, setUsingFallbackPricing] = useState(false);
-  const [accountId, setAccountId] = useState('');
-  const [seedExpirations, setSeedExpirations] = useState({});
+  const [accountId, setAccountId] = useState("");
+  const [seedExpirations, setSeedExpirations] = useState(() =>
+    Object.create(null),
+  );
   const [nowTs, setNowTs] = useState(Date.now());
-  const [hasImages, setHasImages] = useState({});
-  const [decryptedImages, setDecryptedImages] = useState({});
+  const [hasImages, setHasImages] = useState(() => Object.create(null));
+  const [decryptedImages, setDecryptedImages] = useState(() =>
+    Object.create(null),
+  );
   const [imageFile, setImageFile] = useState(null);
   const [enlargedImage, setEnlargedImage] = useState(null);
-  const [imagePreviewName, setImagePreviewName] = useState('');
+  const [imagePreviewName, setImagePreviewName] = useState("");
   const [addingImageFor, setAddingImageFor] = useState(null);
   const [pendingImageFile, setPendingImageFile] = useState(null);
-  const [encryptedSnapshots, setEncryptedSnapshots] = useState({});
-  const [showEncrypted, setShowEncrypted] = useState({});
   const waitingRef = useRef(false);
   const authClientRef = useRef(null);
   const [isSafari, setIsSafari] = useState(false);
   const [authReady, setAuthReady] = useState(false);
-  const seedClearTimeouts = useRef({});
+  const seedClearTimeouts = useRef(Object.create(null));
+  const sessionGeneration = useRef(0);
+  const sensitiveGeneration = useRef(0);
+  const imageUrls = useRef(new Set());
+  const [search, setSearch] = useState("");
+  const [showDraft, setShowDraft] = useState(false);
+  const [legacyWarning, setLegacyWarning] = useState(false);
+  const [legacyItems, setLegacyItems] = useState(() => Object.create(null));
 
   async function estimateCost(operation, count) {
     if (!backendActor) {
-      throw new Error('Backend is not initialized yet. Please re-authenticate.');
+      throw new Error(
+        "Backend is not initialized yet. Please re-authenticate.",
+      );
     }
     const payloadCount = BigInt(count);
     if (backendActor.estimate_cost_v2) {
@@ -311,64 +427,78 @@ function App() {
   const principalText = useMemo(() => getPrincipalText(identity), [identity]);
 
   const isSecureContext = useMemo(() => {
-    if (typeof window === 'undefined') return true;
+    if (typeof window === "undefined") return true;
     if (window.isSecureContext) return true;
     const { protocol, hostname } = window.location;
-    return protocol === 'https:' || isLocalHostname(hostname);
+    return protocol === "https:" || isLocalHostname(hostname);
   }, []);
   const isLocalEnvironment = useMemo(() => {
-    if (typeof window === 'undefined') return false;
+    if (typeof window === "undefined") return false;
     return isLocalHostname(window.location.hostname);
   }, []);
   const statusTone = useMemo(() => getStatusTone(status), [status]);
   const identityProviderUrl = useMemo(() => getIdentityProviderUrl(), []);
-  const identityProviderLabel = identityProviderUrl.includes('localhost')
-    ? 'Local Internet Identity'
-    : 'Internet Identity';
   const pricingNote = isLocalEnvironment
-    ? 'Local development uses a conservative estimate because the replica cannot query the mainnet XRC canister.'
+    ? "Local development uses a conservative estimate because the replica cannot query the mainnet XRC canister."
     : usingFallbackPricing
-      ? 'Showing a fallback estimate until live pricing returns.'
-      : 'Estimate updates from current pricing data.';
+      ? "Showing a fallback estimate until live pricing returns."
+      : "Estimate updates from current pricing data.";
   const overviewCards = useMemo(
     () => [
       {
-        label: 'Vault balance',
-        value: accountDetails ? `${formatIcp(accountDetails.balance)} ICP` : identity ? 'Loading...' : 'Sign in to view',
-        note: 'Funds are used for encryption, decryption, and ledger fees.',
+        label: "Vault balance",
+        value: accountDetails
+          ? `${formatIcp(accountDetails.balance)} ICP`
+          : identity
+            ? "Loading..."
+            : "Sign in to view",
+        note: "Funds are used for encryption, decryption, and ledger fees.",
       },
       {
-        label: 'Typical secure action',
-        value: estimatedCost ? `~${estimatedCost} ICP` : isLocalEnvironment ? 'Local estimate loading' : 'Live rate loading',
+        label: "Reveal estimate",
+        value: estimatedCost
+          ? `~${estimatedCost} ICP`
+          : isLocalEnvironment
+            ? "Local estimate loading"
+            : "Live rate loading",
         note: pricingNote,
       },
       {
-        label: 'Auto-clear timer',
-        value: `${Math.floor(SEED_TTL_MS / 60000)} minutes`,
-        note: 'Revealed secrets hide and clear automatically after the timer expires.',
+        label: "Auto-clear timer",
+        value: "60 seconds",
+        note: "Revealed secrets hide and clear automatically after the timer expires.",
       },
       {
-        label: 'Stored items',
-        value: identity ? `${seedNames.length}` : 'Private until login',
-        note: identity ? 'Labels are visible only after you authenticate.' : 'Your vault list appears after sign-in.',
+        label: "Stored items",
+        value: identity ? `${seedNames.length}` : "Private until login",
+        note: identity
+          ? "Labels are visible only after you authenticate."
+          : "Your vault list appears after sign-in.",
       },
     ],
-    [accountDetails, estimatedCost, identity, isLocalEnvironment, pricingNote, seedNames.length],
+    [
+      accountDetails,
+      estimatedCost,
+      identity,
+      isLocalEnvironment,
+      pricingNote,
+      seedNames.length,
+    ],
   );
 
   function pricingEstimateSuffix(fallback) {
     if (!fallback) {
-      return '';
+      return "";
     }
 
     return isLocalEnvironment
-      ? ' (Using the local development pricing estimate.)'
-      : ' (Using fallback exchange rate estimate.)';
+      ? " (Using the local development pricing estimate.)"
+      : " (Using fallback exchange rate estimate.)";
   }
 
   useEffect(() => {
-    if (typeof navigator !== 'undefined') {
-      const ua = navigator.userAgent || '';
+    if (typeof navigator !== "undefined") {
+      const ua = navigator.userAgent || "";
       setIsSafari(/safari/i.test(ua) && !/chrome|crios|android/i.test(ua));
     }
 
@@ -381,7 +511,9 @@ function App() {
         }
       })
       .catch(() => {
-        setStatus('Unable to initialize authentication. Please reload and try again.');
+        setStatus(
+          "Unable to initialize authentication. Please reload and try again.",
+        );
       });
   }, []);
 
@@ -392,15 +524,15 @@ function App() {
   useEffect(() => {
     if (!backendCanisterId) {
       setStatus(
-        'Backend canister environment is missing. Run `icp deploy` first, or start the Vite dev server after deploying `seed-vault-backend`.',
+        "Backend canister environment is missing. Run `icp deploy` first, or start the Vite dev server after deploying `seed-vault-backend`.",
       );
     }
   }, []);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === "undefined") return;
     const { protocol, hostname, pathname, search, hash } = window.location;
-    if (protocol !== 'https:' && !isLocalHostname(hostname)) {
+    if (protocol !== "https:" && !isLocalHostname(hostname)) {
       window.location.href = `https://${hostname}${pathname}${search}${hash}`;
     }
   }, []);
@@ -413,78 +545,75 @@ function App() {
   }, [identity, backendActor]);
 
   useEffect(() => {
-    if (!identity || !backendActor) return undefined;
-
-    const intervalId = setInterval(() => {
-      if (!waitingRef.current && !loading) {
-        loadAccount();
-      }
-    }, 60000);
-
-    return () => clearInterval(intervalId);
-  }, [identity, backendActor, loading]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !principalText) {
-      Object.values(seedClearTimeouts.current).forEach((timeoutId) => clearTimeout(timeoutId));
-      seedClearTimeouts.current = {};
-      setDecryptedSeeds({});
-      setSeedExpirations({});
-      setHiddenSeeds({});
-      return;
+    try {
+      purgeLegacyPlaintext(window.sessionStorage);
+    } catch (_) {
+      /* Storage may be disabled. */
     }
-
-    const restored = {};
-    const expirations = {};
-    const hidden = {};
-    const prefix = `seed_${principalText}_`;
-    const now = Date.now();
-
-    Object.values(seedClearTimeouts.current).forEach((timeoutId) => clearTimeout(timeoutId));
-    seedClearTimeouts.current = {};
-
-    for (let i = 0; i < window.sessionStorage.length; i += 1) {
-      const key = window.sessionStorage.key(i);
-      if (!key || !key.startsWith(prefix)) continue;
-      const seedName = key.substring(prefix.length);
-      try {
-        const parsed = JSON.parse(window.sessionStorage.getItem(key));
-        if (parsed?.expiresAt && parsed?.value && parsed.expiresAt > now) {
-          restored[seedName] = parsed.value;
-          expirations[seedName] = parsed.expiresAt;
-          hidden[seedName] = true;
-          const remaining = parsed.expiresAt - now;
-          seedClearTimeouts.current[seedName] = setTimeout(() => clearDecryptedSeed(seedName), remaining);
-        } else {
-          window.sessionStorage.removeItem(key);
-        }
-      } catch (_) {
-        window.sessionStorage.removeItem(key);
-      }
-    }
-
-    setDecryptedSeeds(restored);
-    setSeedExpirations(expirations);
-    setHiddenSeeds(hidden);
+    clearSensitive();
+    return () => clearSensitive();
   }, [principalText]);
 
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) clearSensitive();
+    };
+    const onPageHide = () => clearSensitive();
+    const onEscape = (event) => {
+      if (event.key === "Escape") clearSensitive();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("keydown", onEscape);
+    };
+  }, []);
+
+  function clearSensitive() {
+    sensitiveGeneration.current += 1;
+    Object.values(seedClearTimeouts.current).forEach(clearTimeout);
+    seedClearTimeouts.current = Object.create(null);
+    imageUrls.current.forEach((url) => URL.revokeObjectURL(url));
+    imageUrls.current.clear();
+    setDecryptedSeeds(Object.create(null));
+    setDecryptedImages(Object.create(null));
+    setSeedExpirations(Object.create(null));
+    setHiddenSeeds(Object.create(null));
+    setEnlargedImage(null);
+    setPhrase("");
+    setImageFile(null);
+    setPendingImageFile(null);
+    setImagePreviewName("");
+    setShowDraft(false);
+    setCopyStatuses(Object.create(null));
+    waitingRef.current = false;
+    setIsWaiting(false);
+    setPaymentPrompt(null);
+  }
+
+  useEffect(() => {
     if (!accountDetails) {
-      setAccountId('');
+      setAccountId("");
       return undefined;
     }
 
     let cancelled = false;
     (async () => {
       try {
-        const id = await computeAccountId(accountDetails.canister, accountDetails.subaccount);
+        const id = await computeAccountId(
+          accountDetails.canister,
+          accountDetails.subaccount,
+        );
         if (!cancelled) {
           setAccountId(id);
         }
       } catch (_) {
         if (!cancelled) {
-          setAccountId('');
-          setStatus((prev) => prev || 'Unable to compute account ID.');
+          setAccountId("");
+          setStatus((prev) => prev || "Unable to compute account ID.");
         }
       }
     })();
@@ -502,20 +631,22 @@ function App() {
       clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
         logout();
-        setStatus('Logged out after 10 minutes of inactivity for your security.');
+        setStatus(
+          "Logged out after 10 minutes of inactivity for your security.",
+        );
       }, 600000);
     };
 
     resetTimeout();
-    window.addEventListener('mousemove', resetTimeout);
-    window.addEventListener('keydown', resetTimeout);
-    window.addEventListener('touchstart', resetTimeout);
+    window.addEventListener("mousemove", resetTimeout);
+    window.addEventListener("keydown", resetTimeout);
+    window.addEventListener("touchstart", resetTimeout);
 
     return () => {
       clearTimeout(timeoutId);
-      window.removeEventListener('mousemove', resetTimeout);
-      window.removeEventListener('keydown', resetTimeout);
-      window.removeEventListener('touchstart', resetTimeout);
+      window.removeEventListener("mousemove", resetTimeout);
+      window.removeEventListener("keydown", resetTimeout);
+      window.removeEventListener("touchstart", resetTimeout);
     };
   }, [identity]);
 
@@ -525,34 +656,39 @@ function App() {
     const interval = setInterval(() => {
       const now = Date.now();
       setNowTs(now);
-      const expired = [];
-      setSeedExpirations((prev) => {
-        const next = { ...prev };
-        Object.entries(prev).forEach(([seedName, expiresAt]) => {
-          if (expiresAt <= now) {
-            expired.push(seedName);
-            delete next[seedName];
-          }
-        });
-        return next;
+      Object.entries(seedExpirations).forEach(([seedName, expiresAt]) => {
+        if (expiresAt <= now) clearDecryptedSeed(seedName);
       });
-
-      if (expired.length > 0) {
-        expired.forEach((name) => clearDecryptedSeed(name));
-        setStatus((prev) => prev || 'Decrypted seeds cleared automatically for safety.');
-      }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [identity, principalText]);
+  }, [identity, principalText, seedExpirations]);
+
+  useEffect(() => {
+    if (!identity) return undefined;
+    const check = setInterval(async () => {
+      if (
+        authClientRef.current &&
+        !(await authClientRef.current.isAuthenticated())
+      ) {
+        await logout();
+        setStatus("Session expired. Sign in again to open your vault.");
+      }
+    }, 10_000);
+    return () => clearInterval(check);
+  }, [identity]);
 
   async function login() {
     if (!isSecureContext) {
-      setStatus('Login requires HTTPS or localhost to enable WebAuthn. Please reopen the app over HTTPS.');
+      setStatus(
+        "Login requires HTTPS or localhost to enable WebAuthn. Please reopen the app over HTTPS.",
+      );
       return;
     }
     if (!backendCanisterId) {
-      setStatus('Run `icp deploy` before signing in so the frontend can discover the backend canister.');
+      setStatus(
+        "Run `icp deploy` before signing in so the frontend can discover the backend canister.",
+      );
       return;
     }
 
@@ -561,69 +697,64 @@ function App() {
 
     const loginOptions = {
       identityProvider: identityProviderUrl,
+      allowPinAuthentication: false,
       onSuccess: async () => {
         const loggedInIdentity = client.getIdentity();
         setIdentity(loggedInIdentity);
-        setStatus('');
+        setStatus("");
       },
       onError: (err) => setStatus(`Login failed. ${err?.message || err}`),
-      windowOpenerFeatures: isSafari ? '' : 'left=100,top=100,width=500,height=700',
-      maxTimeToLive: BigInt(15) * BigInt(60) * BigInt(1_000_000_000), // 15 minutes in ns
+      windowOpenerFeatures: isSafari
+        ? ""
+        : "left=100,top=100,width=500,height=700",
+      maxTimeToLive: BigInt(15) * BigInt(60) * BigInt(1_000_000_000), // 160 seconds in ns
     };
-
-    // Safari (especially on mobile) is more permissive with full-page redirects than popups.
-    if (isSafari) {
-      loginOptions.maxTimeToLive = BigInt(24) * BigInt(60 * 60) * BigInt(1_000_000_000); // 24h in ns
-    }
 
     await client.login(loginOptions);
   }
 
   async function logout() {
-    if (!authClientRef.current) {
-      authClientRef.current = await createAuthClient();
-    }
-    await authClientRef.current.logout();
-    if (typeof window !== 'undefined' && principalText) {
-      const prefix = `seed_${principalText}_`;
-      for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
-        const key = window.sessionStorage.key(i);
-        if (key && key.startsWith(prefix)) {
-          window.sessionStorage.removeItem(key);
-        }
-      }
-    }
-    Object.values(seedClearTimeouts.current).forEach((timeoutId) => clearTimeout(timeoutId));
-    seedClearTimeouts.current = {};
+    sessionGeneration.current += 1;
+    waitingRef.current = false;
+    setPaymentPrompt(null);
+    clearSensitive();
     setIdentity(null);
+    try {
+      await authClientRef.current?.logout();
+    } catch (_) {
+      setStatus("Vault locked. Reload before signing in again.");
+    }
+    setIdentity(null);
+    setLegacyItems(Object.create(null));
+    setLegacyWarning(false);
+    setSearch("");
     setSeedNames([]);
-    setDecryptedSeeds({});
-    setDecryptedImages({});
-    setSeedExpirations({});
-    setHasImages({});
-    setEncryptedSnapshots({});
-    setShowEncrypted({});
+    setDecryptedSeeds(Object.create(null));
+    setDecryptedImages(Object.create(null));
+    setSeedExpirations(Object.create(null));
+    setHasImages(Object.create(null));
     setAddingImageFor(null);
     setPendingImageFile(null);
     setAccountDetails(null);
     setEstimatedCost(null);
     setEstimateTimestamp(null);
-    setCopyStatus('');
-    setCopyStatuses({});
+    setCopyStatus("");
+    setCopyStatuses(Object.create(null));
     setIsTransferOpen(false);
-    setRecipient('');
-    setTransferAmount('');
+    setRecipient("");
+    setTransferAmount("");
   }
 
   async function loadAccount() {
+    const session = sessionGeneration.current;
     setIsRefreshing(true);
     let hadError = false;
     try {
       try {
         const details = await backendActor.get_account_details();
+        if (session !== sessionGeneration.current) return;
         setAccountDetails(details);
       } catch (error) {
-        console.error('get_account_details failed', error);
         hadError = true;
       }
 
@@ -631,38 +762,24 @@ function App() {
         const cycles = await backendActor.canister_cycles();
         setCanisterCycles(Number(cycles));
       } catch (error) {
-        console.error('canister_cycles failed', error);
         hadError = true;
       }
 
       try {
-        let pricingSnapshot = null;
-        try {
-          if (!isLocalEnvironment && backendActor.refresh_pricing) {
-            pricingSnapshot = await backendActor.refresh_pricing();
-          } else {
-            pricingSnapshot = backendActor.pricing_status ? await backendActor.pricing_status() : null;
-          }
-        } catch (error) {
-          console.error('pricing refresh failed', error);
-          hadError = true;
-        }
-
-      const [encryptEstimate, decryptEstimate, deriveEstimate] = await Promise.all([
-        estimateCost('encrypt', 1),
-        estimateCost('decrypt', 1),
-        estimateCost('derive', 1),
-      ]);
-        const fallback =
-          encryptEstimate.fallback_used || decryptEstimate.fallback_used || deriveEstimate.fallback_used;
-        const costE8s = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
+        const deriveEstimate = await estimateCost("derive", 1);
+        const pricingSnapshot = backendActor.pricing_status
+          ? await backendActor.pricing_status()
+          : null;
+        if (session !== sessionGeneration.current) return;
+        const fallback = deriveEstimate.fallback_used;
+        const costE8s = Number(deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
         setEstimatedCost(formatIcp(costE8s));
 
         const refreshedAtNs = pricingSnapshot?.last_refresh_nanoseconds;
         let refreshedAt;
-        if (typeof refreshedAtNs === 'bigint') {
+        if (typeof refreshedAtNs === "bigint") {
           refreshedAt = Number(refreshedAtNs / 1_000_000n);
-        } else if (typeof refreshedAtNs === 'number') {
+        } else if (typeof refreshedAtNs === "number") {
           refreshedAt = Math.floor(refreshedAtNs / 1_000_000);
         } else if (refreshedAtNs !== undefined && refreshedAtNs !== null) {
           refreshedAt = Number(refreshedAtNs) / 1_000_000;
@@ -670,29 +787,33 @@ function App() {
           refreshedAt = Date.now();
         }
         setEstimateTimestamp(refreshedAt);
-        const usedFallback = Boolean(fallback || pricingSnapshot?.fallback_used);
+        const usedFallback = Boolean(
+          fallback || pricingSnapshot?.fallback_used,
+        );
         setUsingFallbackPricing(usedFallback);
         if (usedFallback && !isLocalEnvironment) {
           setStatus(
-            'Using fallback pricing. Costs may shift once live rates are available—refresh before paying.',
+            "Using fallback pricing. Costs may shift once live rates are available—refresh before paying.",
           );
         }
       } catch (error) {
-      console.error('estimate_cost failed', error);
         hadError = true;
       }
 
       if (hadError) {
-        setStatus((prev) => prev || 'Some data may be stale. Please refresh to retry.');
+        setStatus(
+          (prev) => prev || "Some data may be stale. Please refresh to retry.",
+        );
       }
     } catch (error) {
-      setStatus('Unable to fetch account details. Please try again.');
+      setStatus("Unable to fetch account details. Please try again.");
     } finally {
       setIsRefreshing(false);
     }
   }
 
   async function waitForBalance(required, message) {
+    const session = sessionGeneration.current;
     setIsWaiting(true);
     waitingRef.current = true;
     setPaymentPrompt({
@@ -700,18 +821,26 @@ function App() {
       message,
     });
 
-    setStatus('Awaiting payment...');
+    setStatus("Awaiting payment...");
 
     let checks = 0;
     while (checks < 12 && waitingRef.current) {
       const details = await backendActor.get_account_details();
+      if (
+        !waitingRef.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
       setAccountDetails(details);
       if (Number(details.balance) >= required) {
         if (Number(details.balance) > required * 1.5) {
-          setStatus('Overpayment detected. Excess will remain in your subaccount.');
+          setStatus(
+            "Overpayment detected. Excess will remain in your subaccount.",
+          );
         }
         setPaymentPrompt(null);
-        setStatus('Payment received. Proceeding...');
+        setStatus("Payment received. Proceeding...");
         setIsWaiting(false);
         waitingRef.current = false;
         return;
@@ -722,108 +851,56 @@ function App() {
     setPaymentPrompt(null);
     setIsWaiting(false);
     const timeoutMessage = waitingRef.current
-      ? 'Payment timeout.'
-      : 'Payment cancelled by user.';
+      ? "Payment timeout."
+      : "Payment cancelled by user.";
     waitingRef.current = false;
     setStatus(timeoutMessage);
     throw new Error(timeoutMessage);
   }
 
-  async function hkdfExpand(keyBytes, info) {
-    const key = await crypto.subtle.importKey(
-      'raw',
-      keyBytes,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign'],
-    );
-    const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(info));
-    return new Uint8Array(signature);
-  }
-
-  async function deriveAesKeyVariantsFromVetKey(vetKeyBytes) {
-    const hashed = new Uint8Array(await crypto.subtle.digest('SHA-256', vetKeyBytes));
-    const expanded = await hkdfExpand(hashed, 'aes-256-gcm-seed-vault');
-    const primary = expanded.subarray(0, 32);
-    const legacy = hashed.subarray(0, 32);
-    return { primary, legacy };
-  }
-
   async function deriveSymmetricKey(seedName) {
     const transportSecretKey = TransportSecretKey.random();
-    let encryptedKeyBytes;
-    try {
-      encryptedKeyBytes = await backendActor.encrypted_symmetric_key_for_seed(
+    const [encryptedKeyBytes, publicKeyBytes] = await Promise.all([
+      backendActor.encrypted_symmetric_key_for_seed(
         seedName,
         transportSecretKey.publicKeyBytes(),
-      );
-    } catch (error) {
-      throw new Error(`vetKD derivation failed: ${error.message}`);
-    }
-    const encryptedVetKey = EncryptedVetKey.deserialize(new Uint8Array(encryptedKeyBytes));
-    const derivedPublicKeyBytes = await backendActor.public_key();
-    const derivedPublicKey = DerivedPublicKey.deserialize(new Uint8Array(derivedPublicKeyBytes));
-    const input = new TextEncoder().encode(seedName);
-    let vetKey;
-    try {
-      vetKey = encryptedVetKey.decryptAndVerify(transportSecretKey, derivedPublicKey, input);
-    } catch (error) {
-      throw new Error(`vetKD decryption failed: ${error.message}`);
-    }
-
-    // Ensure the value passed to WebCrypto is an ArrayBufferView/ArrayBuffer.
-    const vetKeyBytes =
-      vetKey instanceof Uint8Array
-        ? vetKey
-        : vetKey instanceof ArrayBuffer
-          ? new Uint8Array(vetKey)
-          : ArrayBuffer.isView(vetKey)
-            ? new Uint8Array(vetKey.buffer, vetKey.byteOffset, vetKey.byteLength)
-            : new Uint8Array(vetKey);
-
-    const { primary } = await deriveAesKeyVariantsFromVetKey(vetKeyBytes);
-    return primary;
-  }
-
-  async function encrypt(plaintext, key) {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const aesKey = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);
-    const encoded =
-      typeof plaintext === 'string'
-        ? new TextEncoder().encode(plaintext)
-        : plaintext instanceof Uint8Array
-          ? plaintext
-          : new Uint8Array(plaintext);
-    const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, encoded);
-    return { cipher: new Uint8Array(cipher), iv };
-  }
-
-  async function decrypt(cipher, key, iv) {
-    const aesKey = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']);
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, cipher);
-    return new TextDecoder().decode(new Uint8Array(plaintext));
-  }
-
-  async function decryptBytes(cipher, key, iv) {
-    const aesKey = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']);
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, cipher);
-    return new Uint8Array(plaintext);
+      ),
+      backendActor.public_key(),
+    ]);
+    const vetKey = EncryptedVetKey.deserialize(
+      new Uint8Array(encryptedKeyBytes),
+    ).decryptAndVerify(
+      transportSecretKey,
+      DerivedPublicKey.deserialize(new Uint8Array(publicKeyBytes)),
+      new TextEncoder().encode(seedName),
+    );
+    return keyFromVetKey(vetKey);
   }
 
   async function loadSeeds() {
+    const session = sessionGeneration.current;
     setLoading(true);
     try {
       const names = await backendActor.get_seed_names();
+      if (session !== sessionGeneration.current) return;
       const normalized = names.map((entry) => entry.name || entry);
       const imageMap = names.reduce((acc, entry) => {
         const key = entry.name || entry;
         acc[key] = Boolean(entry.has_image);
         return acc;
-      }, {});
+      }, Object.create(null));
       setHasImages(imageMap);
+      setLegacyItems(
+        Object.assign(
+          Object.create(null),
+          ...names.map((entry) => ({
+            [entry.name]: Number(entry.encryption_version) !== 2,
+          })),
+        ),
+      );
       setSeedNames(normalized);
       setDecryptedSeeds((current) => {
-        const retained = {};
+        const retained = Object.create(null);
         normalized.forEach((seedName) => {
           if (current[seedName]) {
             retained[seedName] = current[seedName];
@@ -832,7 +909,7 @@ function App() {
         return retained;
       });
       setHiddenSeeds((current) => {
-        const retained = {};
+        const retained = Object.create(null);
         normalized.forEach((seedName) => {
           if (seedName in current) {
             retained[seedName] = current[seedName];
@@ -841,7 +918,7 @@ function App() {
         return retained;
       });
       setDecryptedImages((current) => {
-        const retained = {};
+        const retained = Object.create(null);
         normalized.forEach((seedName) => {
           if (current[seedName]) {
             retained[seedName] = current[seedName];
@@ -850,41 +927,50 @@ function App() {
         return retained;
       });
     } catch (error) {
-      setStatus('Failed to load seeds. Please try again.');
+      setStatus("Failed to load seeds. Please try again.");
     } finally {
       setLoading(false);
     }
   }
 
   function persistDecryptedSeed(seedName, phraseText) {
-    if (typeof window === 'undefined' || !principalText || !window.sessionStorage) return;
+    if (!principalText || document.hidden) return;
     const expiresAt = Date.now() + SEED_TTL_MS;
-    const payload = { value: phraseText, expiresAt };
-    window.sessionStorage.setItem(seedStorageKey(principalText, seedName), JSON.stringify(payload));
-    setDecryptedSeeds((prev) => ({ ...prev, [seedName]: phraseText }));
-    setHiddenSeeds((prev) => ({ ...prev, [seedName]: true }));
-    setSeedExpirations((prev) => ({ ...prev, [seedName]: expiresAt }));
+
+    setDecryptedSeeds((prev) => ({
+      __proto__: null,
+      ...prev,
+      [seedName]: phraseText,
+    }));
+    setHiddenSeeds((prev) => ({ __proto__: null, ...prev, [seedName]: true }));
+    setSeedExpirations((prev) => ({
+      __proto__: null,
+      ...prev,
+      [seedName]: expiresAt,
+    }));
+    setEnlargedImage(null);
     if (seedClearTimeouts.current[seedName]) {
       clearTimeout(seedClearTimeouts.current[seedName]);
     }
-    seedClearTimeouts.current[seedName] = setTimeout(() => clearDecryptedSeed(seedName), SEED_TTL_MS);
+    seedClearTimeouts.current[seedName] = setTimeout(
+      () => clearDecryptedSeed(seedName),
+      SEED_TTL_MS,
+    );
   }
 
   function clearDecryptedSeed(seedName) {
-    if (typeof window !== 'undefined' && principalText) {
-      window.sessionStorage.removeItem(seedStorageKey(principalText, seedName));
-    }
+    setEnlargedImage(null);
     if (seedClearTimeouts.current[seedName]) {
       clearTimeout(seedClearTimeouts.current[seedName]);
       delete seedClearTimeouts.current[seedName];
     }
     setDecryptedSeeds((prev) => {
-      const next = { ...prev };
+      const next = { __proto__: null, ...prev };
       delete next[seedName];
       return next;
     });
     setDecryptedImages((prev) => {
-      const next = { ...prev };
+      const next = { __proto__: null, ...prev };
       if (next[seedName]) {
         try {
           URL.revokeObjectURL(next[seedName]);
@@ -896,23 +982,25 @@ function App() {
       return next;
     });
     setSeedExpirations((prev) => {
-      const next = { ...prev };
+      const next = { __proto__: null, ...prev };
       delete next[seedName];
       return next;
     });
     setHiddenSeeds((prev) => {
-      const next = { ...prev };
+      const next = { __proto__: null, ...prev };
       delete next[seedName];
       return next;
     });
     setCopyStatuses((prev) => {
-      const next = { ...prev };
+      const next = { __proto__: null, ...prev };
       delete next[seedName];
       return next;
     });
   }
 
   async function decryptAllForSeed(seedName) {
+    const generation = sensitiveGeneration.current;
+    const session = sessionGeneration.current;
     const validation = validateSeedNameClient(seedName);
     if (!validation.ok) {
       setStatus(validation.error);
@@ -920,128 +1008,206 @@ function App() {
     }
     const normalizedName = validation.value;
     if (!principalText) {
-      setStatus('Identity is not ready yet. Please re-authenticate.');
+      setStatus("Identity is not ready yet. Please re-authenticate.");
       return;
     }
-    setDecryptingSeeds((prev) => ({ ...prev, [seedName]: true }));
+    setDecryptingSeeds((prev) => ({
+      __proto__: null,
+      ...prev,
+      [seedName]: true,
+    }));
     setStatus(`Preparing to decrypt "${normalizedName}"...`);
     try {
       const hasImage = hasImages[normalizedName];
       const decryptOps = hasImage ? 2 : 1;
       const [decryptEstimate, deriveEstimate] = await Promise.all([
-        estimateCost('decrypt', decryptOps),
-        estimateCost('derive', 1),
+        estimateCost("decrypt", decryptOps),
+        estimateCost("derive", 1),
       ]);
-      const fallback = decryptEstimate.fallback_used || deriveEstimate.fallback_used;
-      const required = Number(decryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
-      const imageMention = hasImage ? ' and attached image' : '';
+      const fallback =
+        decryptEstimate.fallback_used || deriveEstimate.fallback_used;
+      const required =
+        Number(decryptEstimate.icp_e8s + deriveEstimate.icp_e8s) +
+        LEDGER_FEE_E8S;
+      const imageMention = hasImage ? " and attached image" : "";
       const confirmed = window.confirm(
         `Decrypting "${normalizedName}"${imageMention} will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${pricingEstimateSuffix(
           fallback,
-        )} Continue?\n\nWarning: Decrypt only on trusted devices. Seed data will Auto-encrypt and clear after 5 minutes.`,
+        )} Continue?\n\nWarning: Decrypt only on trusted devices. Revealed data clears from memory after 60 seconds.`,
       );
       if (!confirmed) {
-        setDecryptingSeeds((prev) => ({ ...prev, [seedName]: false }));
-        setStatus('');
+        setDecryptingSeeds((prev) => ({
+          __proto__: null,
+          ...prev,
+          [seedName]: false,
+        }));
+        setStatus("");
         return;
       }
 
       setLoading(true);
-      setStatus(`Attempting payment for decryption of "${normalizedName}"${imageMention}...`);
+      setStatus(
+        `Attempting payment for decryption of "${normalizedName}"${imageMention}...`,
+      );
       await waitForBalance(
         required,
-        `Please transfer at least ${formatIcp(required)} ICP for decryption${hasImage ? ' (seed and image)' : ''} and key derivation.`,
+        `Please transfer at least ${formatIcp(required)} ICP for decryption${hasImage ? " (seed and image)" : ""} and key derivation.`,
       );
       setStatus(`Decrypting "${seedName}"${imageMention}...`);
+      if (
+        generation !== sensitiveGeneration.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
       const transportSecretKey = TransportSecretKey.random();
       const result = await backendActor.get_ciphers_and_key(
         normalizedName,
         transportSecretKey.publicKeyBytes(),
       );
-      if ('err' in result) {
+      if ("err" in result) {
         throw new Error(result.err);
       }
-      const [seedCipher, seedIv, imageCipherOpt, imageIvOpt, encryptedKeyBytes] = result.ok;
+      const [
+        seedCipher,
+        seedIv,
+        imageCipherOpt,
+        imageIvOpt,
+        encryptedKeyBytes,
+      ] = result.ok;
 
-      const encryptedVetKey = EncryptedVetKey.deserialize(new Uint8Array(encryptedKeyBytes));
+      const encryptedVetKey = EncryptedVetKey.deserialize(
+        new Uint8Array(encryptedKeyBytes),
+      );
       const derivedPublicKeyBytes = await backendActor.public_key();
-      const derivedPublicKey = DerivedPublicKey.deserialize(new Uint8Array(derivedPublicKeyBytes));
+      const derivedPublicKey = DerivedPublicKey.deserialize(
+        new Uint8Array(derivedPublicKeyBytes),
+      );
       const input = new TextEncoder().encode(normalizedName);
       let vetKey;
       try {
-        vetKey = encryptedVetKey.decryptAndVerify(transportSecretKey, derivedPublicKey, input);
+        vetKey = encryptedVetKey.decryptAndVerify(
+          transportSecretKey,
+          derivedPublicKey,
+          input,
+        );
       } catch (error) {
         throw new Error(`vetKD decryption failed: ${error.message}`);
       }
 
-      const vetKeyBytes =
-        vetKey instanceof Uint8Array
-          ? vetKey
-          : vetKey instanceof ArrayBuffer
-            ? new Uint8Array(vetKey)
-            : ArrayBuffer.isView(vetKey)
-              ? new Uint8Array(vetKey.buffer, vetKey.byteOffset, vetKey.byteLength)
-              : new Uint8Array(vetKey);
-      const { primary } = await deriveAesKeyVariantsFromVetKey(vetKeyBytes);
-      const phraseText = await decrypt(new Uint8Array(seedCipher), primary, new Uint8Array(seedIv));
-      persistDecryptedSeed(normalizedName, phraseText);
-
-      const seedCipherBase64 = bytesToBase64(seedCipher);
-      const seedIvBase64 = bytesToBase64(seedIv);
-
-      let imageSnapshot = null;
-      // imageCipherOpt and imageIvOpt are optionals; unwrap safely and only decrypt if both exist and have data
-      const imageCipherBytes =
-        Array.isArray(imageCipherOpt) && imageCipherOpt.length > 0
-          ? new Uint8Array(imageCipherOpt[0])
-          : imageCipherOpt instanceof Uint8Array
-            ? imageCipherOpt
+      const key = await keyFromVetKey(vetKey);
+      const cipher = new Uint8Array(seedCipher);
+      const iv = new Uint8Array(seedIv);
+      const imageCipher = imageCipherOpt
+        ? new Uint8Array(imageCipherOpt)
+        : null;
+      const imageIv = imageIvOpt ? new Uint8Array(imageIvOpt) : null;
+      const legacy = !isCurrentCipher(cipher);
+      let secretBytes;
+      let imageBytes;
+      try {
+        secretBytes = legacy
+          ? await decryptLegacy(cipher, iv)
+          : await decryptVault(cipher, iv, key, principalText, normalizedName);
+        if (imageCipher?.length && imageIv?.length) {
+          imageBytes = !isCurrentCipher(imageCipher)
+            ? await decryptLegacy(imageCipher, imageIv)
+            : await decryptVault(
+                imageCipher,
+                imageIv,
+                key,
+                principalText,
+                normalizedName,
+                "image",
+              );
+        }
+        if (legacy || (imageCipher && !isCurrentCipher(imageCipher))) {
+          const replacement = await encryptVault(
+            secretBytes,
+            key,
+            principalText,
+            normalizedName,
+          );
+          const replacementImage = imageBytes
+            ? await encryptVault(
+                imageBytes,
+                key,
+                principalText,
+                normalizedName,
+                "image",
+              )
             : null;
-      const imageIvBytes =
-        Array.isArray(imageIvOpt) && imageIvOpt.length > 0
-          ? new Uint8Array(imageIvOpt[0])
-          : imageIvOpt instanceof Uint8Array
-            ? imageIvOpt
-            : null;
-
-      if (imageCipherBytes && imageCipherBytes.length > 0 && imageIvBytes && imageIvBytes.length > 0) {
-        const plaintext = await decryptBytes(imageCipherBytes, primary, imageIvBytes);
-        const blob = new Blob([plaintext], { type: 'image/png' });
-        const url = URL.createObjectURL(blob);
-        setDecryptedImages((prev) => ({ ...prev, [normalizedName]: url }));
-
-        const imageCipherBase64 = bytesToBase64(imageCipherBytes);
-        const imageIvBase64 = bytesToBase64(imageIvBytes);
-        imageSnapshot = { cipher: imageCipherBase64, iv: imageIvBase64 };
+          const migrated = await backendActor.upgrade_seed_cipher(
+            normalizedName,
+            cipher,
+            replacement.cipher,
+            replacement.iv,
+            replacementImage?.cipher ?? null,
+            replacementImage?.iv ?? null,
+          );
+          if ("err" in migrated)
+            throw new Error(
+              `Legacy recovery requires re-encryption: ${migrated.err}`,
+            );
+          setLegacyWarning(true);
+          setLegacyItems((prev) => ({
+            __proto__: null,
+            ...prev,
+            [normalizedName]: false,
+          }));
+        }
+        if (
+          generation !== sensitiveGeneration.current ||
+          session !== sessionGeneration.current ||
+          document.hidden
+        )
+          return;
+        persistDecryptedSeed(
+          normalizedName,
+          new TextDecoder().decode(secretBytes),
+        );
+        if (imageBytes) {
+          const url = URL.createObjectURL(
+            new Blob([imageBytes], { type: "image/png" }),
+          );
+          imageUrls.current.add(url);
+          setDecryptedImages((prev) => ({
+            __proto__: null,
+            ...prev,
+            [normalizedName]: url,
+          }));
+        }
+      } finally {
+        secretBytes?.fill(0);
+        imageBytes?.fill(0);
       }
-
-      setEncryptedSnapshots((prev) => ({
-        ...prev,
-        [normalizedName]: {
-          seed: { cipher: seedCipherBase64, iv: seedIvBase64 },
-          image: imageSnapshot,
-        },
-      }));
       await loadAccount();
 
-      backendActor.convert_collected_icp?.().catch(() => {});
       setStatus(
         `"${normalizedName}" decrypted successfully${imageMention}. Auto-clearing in ${Math.floor(
-          SEED_TTL_MS / 60000,
-        )} minutes.`,
+          SEED_TTL_MS / 1000,
+        )} seconds.`,
       );
     } catch (error) {
-      const message = error?.message || `Failed to decrypt "${normalizedName}". Please try again.`;
+      const message =
+        error?.message ||
+        `Failed to decrypt "${normalizedName}". Please try again.`;
       setStatus(message);
     } finally {
-      setDecryptingSeeds((prev) => ({ ...prev, [seedName]: false }));
+      setDecryptingSeeds((prev) => ({
+        __proto__: null,
+        ...prev,
+        [seedName]: false,
+      }));
       setLoading(false);
     }
   }
 
   async function addImageToSeed(seedName) {
+    const generation = sensitiveGeneration.current;
+    const session = sessionGeneration.current;
     if (!pendingImageFile) {
-      setStatus('Select an image before uploading.');
+      setStatus("Select an image before uploading.");
       return;
     }
 
@@ -1052,12 +1218,15 @@ function App() {
     }
     const normalizedName = nameValidation.value;
 
-      const [encryptEstimate, deriveEstimate] = await Promise.all([
-        estimateCost('encrypt', 1),
-        estimateCost('derive', 1),
-      ]);
-    const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
-    const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
+    const [encryptEstimate, deriveEstimate] = await Promise.all([
+      estimateCost("encrypt", 1),
+      estimateCost("derive", 1),
+    ]);
+    const fallback =
+      encryptEstimate.fallback_used || deriveEstimate.fallback_used;
+    const required =
+      Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) +
+      2 * LEDGER_FEE_E8S;
     const confirmed = window.confirm(
       `Encrypting an image for "${normalizedName}" will cost ~${formatIcp(required)} ICP (including ledger fee).${pricingEstimateSuffix(
         fallback,
@@ -1065,24 +1234,49 @@ function App() {
     );
     if (!confirmed) return;
 
-    setStatus('Preparing image upload...');
+    setStatus("Preparing image upload...");
     setLoading(true);
     try {
-      await waitForBalance(required, `Please transfer at least ${formatIcp(required)} ICP to proceed.`);
+      await waitForBalance(
+        required,
+        `Please transfer at least ${formatIcp(required)} ICP to proceed.`,
+      );
+      if (
+        generation !== sensitiveGeneration.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
       const key = await deriveSymmetricKey(normalizedName);
-      const { cipher, iv } = await encrypt(pendingImageFile, key);
+      const { cipher, iv } = await encryptVault(
+        pendingImageFile,
+        key,
+        principalText,
+        normalizedName,
+        "image",
+      );
+      if (
+        generation !== sensitiveGeneration.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
       const result = await backendActor.add_image(normalizedName, cipher, iv);
-      if ('err' in result) {
+      if ("err" in result) {
         throw new Error(result.err);
       }
-      setHasImages((prev) => ({ ...prev, [normalizedName]: true }));
+      setHasImages((prev) => ({
+        __proto__: null,
+        ...prev,
+        [normalizedName]: true,
+      }));
       setPendingImageFile(null);
       setAddingImageFor(null);
-      setStatus('Image uploaded and encrypted.');
+      setStatus("Image uploaded and encrypted.");
       await loadAccount();
     } catch (error) {
-      const message = error?.message || 'Failed to upload image.';
-      if (message.toLowerCase().includes('rate limit')) {
+      const message = error?.message || "Failed to upload image.";
+      if (message.toLowerCase().includes("rate limit")) {
         setStatus(`${message} Please wait a minute and try again.`);
       } else {
         setStatus(message);
@@ -1091,7 +1285,6 @@ function App() {
       setLoading(false);
     }
   }
-
 
   async function deleteSeed(seedName) {
     const validation = validateSeedNameClient(seedName);
@@ -1105,33 +1298,40 @@ function App() {
     );
     if (!confirmed) return;
 
-    const typed = window.prompt('Type DELETE to confirm permanent deletion of this seed.');
-    if (!typed || typed.toUpperCase() !== 'DELETE') {
-      setStatus('Deletion cancelled. Confirmation phrase not entered.');
+    const typed = window.prompt(
+      "Type DELETE to confirm permanent deletion of this seed.",
+    );
+    if (!typed || typed.toUpperCase() !== "DELETE") {
+      setStatus("Deletion cancelled. Confirmation phrase not entered.");
       return;
     }
 
-    setDeletingSeeds((prev) => ({ ...prev, [seedName]: true }));
+    setDeletingSeeds((prev) => ({
+      __proto__: null,
+      ...prev,
+      [seedName]: true,
+    }));
     setLoading(true);
     setStatus(`Deleting "${normalizedName}"...`);
     try {
       const result = await backendActor.delete_seed(normalizedName);
-      if ('err' in result) {
+      if ("err" in result) {
         throw new Error(result.err);
       }
+      clearDecryptedSeed(normalizedName);
       await loadSeeds();
       setDecryptedSeeds((prev) => {
-        const updated = { ...prev };
+        const updated = { __proto__: null, ...prev };
         delete updated[normalizedName];
         return updated;
       });
       setSeedExpirations((prev) => {
-        const updated = { ...prev };
+        const updated = { __proto__: null, ...prev };
         delete updated[normalizedName];
         return updated;
       });
       setDecryptedImages((prev) => {
-        const updated = { ...prev };
+        const updated = { __proto__: null, ...prev };
         if (updated[normalizedName]) {
           try {
             URL.revokeObjectURL(updated[normalizedName]);
@@ -1141,24 +1341,28 @@ function App() {
         return updated;
       });
       setHiddenSeeds((prev) => {
-        const updated = { ...prev };
+        const updated = { __proto__: null, ...prev };
         delete updated[normalizedName];
         return updated;
       });
-      if (typeof window !== 'undefined' && principalText) {
-        window.sessionStorage.removeItem(seedStorageKey(principalText, normalizedName));
-      }
+
       await loadAccount();
       setStatus(`"${normalizedName}" deleted.`);
     } catch (error) {
       setStatus(`Failed to delete "${normalizedName}". Please try again.`);
     } finally {
-      setDeletingSeeds((prev) => ({ ...prev, [seedName]: false }));
+      setDeletingSeeds((prev) => ({
+        __proto__: null,
+        ...prev,
+        [seedName]: false,
+      }));
       setLoading(false);
     }
   }
 
   async function handleAddSeed(event) {
+    const generation = sensitiveGeneration.current;
+    const session = sessionGeneration.current;
     event.preventDefault();
     const validation = validateSeedNameClient(name);
     if (!validation.ok) {
@@ -1173,23 +1377,26 @@ function App() {
     }
     const secretText = secretValidation.value;
     setIsAddingSeed(true);
-    setStatus('Preparing to save secret...');
+    setStatus("Preparing to save secret...");
     try {
       const securityConfirmed = window.confirm(
-        'Warning: Enter and decrypt secrets only on trusted devices. Proceed to encrypt?',
+        "Warning: Enter and decrypt secrets only on trusted devices. Proceed to encrypt?",
       );
       if (!securityConfirmed) {
         setIsAddingSeed(false);
-        setStatus('');
+        setStatus("");
         return;
       }
 
       const [encryptEstimate, deriveEstimate] = await Promise.all([
-        estimateCost('encrypt', 1),
-        estimateCost('derive', 1),
+        estimateCost("encrypt", imageFile ? 2 : 1),
+        estimateCost("derive", 1),
       ]);
-      const fallback = encryptEstimate.fallback_used || deriveEstimate.fallback_used;
-      const required = Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) + LEDGER_FEE_E8S;
+      const fallback =
+        encryptEstimate.fallback_used || deriveEstimate.fallback_used;
+      const required =
+        Number(encryptEstimate.icp_e8s + deriveEstimate.icp_e8s) +
+        2 * LEDGER_FEE_E8S;
       const confirmed = window.confirm(
         `Saving "${trimmedName}" will cost ~${formatIcp(required)} ICP (including ledger fee and buffer).${pricingEstimateSuffix(
           fallback,
@@ -1197,55 +1404,74 @@ function App() {
       );
       if (!confirmed) {
         setIsAddingSeed(false);
-        setStatus('');
+        setStatus("");
         return;
       }
 
-      setStatus('Attempting payment for encryption...');
+      setStatus("Attempting payment for encryption...");
       setLoading(true);
       await waitForBalance(
         required,
         `Please transfer at least ${formatIcp(required)} ICP for encryption and key derivation.`,
       );
       setStatus(`Encrypting and saving "${trimmedName}"...`);
+      if (
+        generation !== sensitiveGeneration.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
       const key = await deriveSymmetricKey(trimmedName);
-      const { cipher, iv } = await encrypt(secretText, key);
+      const { cipher, iv } = await encryptVault(
+        secretText,
+        key,
+        principalText,
+        trimmedName,
+      );
       // bindgen expects optional blobs as `null` or a raw Uint8Array. The old
       // dfx shape (`[]` / `[value]`) causes the backend to treat "no image" as
       // "empty image provided", which rejects the save.
       let imageCipherOpt = null;
       let imageIvOpt = null;
       if (imageFile) {
-        const { cipher: imgCipher, iv: imgIv } = await encrypt(imageFile, key);
+        const { cipher: imgCipher, iv: imgIv } = await encryptVault(
+          imageFile,
+          key,
+          principalText,
+          trimmedName,
+          "image",
+        );
         imageCipherOpt = imgCipher;
         imageIvOpt = imgIv;
       }
-      const result = await backendActor.add_seed(trimmedName, cipher, iv, imageCipherOpt, imageIvOpt);
-      if ('err' in result) {
+      if (
+        generation !== sensitiveGeneration.current ||
+        session !== sessionGeneration.current ||
+        document.hidden
+      )
+        throw new Error("Vault operation cancelled.");
+      const result = await backendActor.add_seed(
+        trimmedName,
+        cipher,
+        iv,
+        imageCipherOpt,
+        imageIvOpt,
+      );
+      if ("err" in result) {
         setStatus(result.err);
         return;
       }
-      setName('');
-      setPhrase('');
+      setName("");
+      setPhrase("");
       setImageFile(null);
-      setImagePreviewName('');
-      setEncryptedSnapshots((prev) => ({
-        ...prev,
-        [trimmedName]: {
-          seed: {
-            cipher: bytesToBase64(cipher),
-            iv: bytesToBase64(iv),
-          },
-        },
-      }));
+      setImagePreviewName("");
       await loadSeeds();
       await loadAccount();
-      setStatus('Secret saved');
-
-      backendActor.convert_collected_icp?.().catch(() => {});
+      setStatus("Secret saved");
     } catch (error) {
-      const message = error?.message || 'Failed to save secret. Please try again.';
-      if (message.toLowerCase().includes('rate limit')) {
+      const message =
+        error?.message || "Failed to save secret. Please try again.";
+      if (message.toLowerCase().includes("rate limit")) {
         setStatus(`${message} Please wait a minute and try again.`);
       } else {
         setStatus(message);
@@ -1260,24 +1486,30 @@ function App() {
     event.preventDefault();
     if (!recipient || !transferAmount) return;
 
-    const amountNum = parseFloat(transferAmount);
-    if (Number.isNaN(amountNum) || amountNum <= 0) {
-      setStatus('Invalid amount');
+    if (!/^\d+(?:\.\d{1,8})?$/.test(transferAmount)) {
+      setStatus("Enter a positive ICP amount with at most 8 decimal places.");
       return;
     }
-
-    const amountE8s = Math.floor(amountNum * 1e8);
+    const [whole, fraction = ""] = transferAmount.split(".");
+    const amountE8s =
+      BigInt(whole) * 100_000_000n + BigInt(fraction.padEnd(8, "0"));
+    if (amountE8s <= 0n) {
+      setStatus("Amount must be greater than zero.");
+      return;
+    }
     const isPid = isValidPrincipal(recipient);
 
     if (!isPid) {
-      setStatus('Invalid recipient: must be a Principal ID');
+      setStatus("Invalid recipient: must be a Principal ID");
       return;
     }
 
-    const totalE8s = amountE8s + LEDGER_FEE_E8S;
+    const totalE8s = amountE8s + BigInt(LEDGER_FEE_E8S);
 
-    if (accountDetails && Number(accountDetails.balance) < totalE8s) {
-      setStatus(`Insufficient balance: need at least ${formatIcp(totalE8s)} ICP (including fees)`);
+    if (accountDetails && BigInt(accountDetails.balance) < totalE8s) {
+      setStatus(
+        `Insufficient balance: need at least ${formatIcp(totalE8s)} ICP (including fees)`,
+      );
       return;
     }
 
@@ -1287,10 +1519,10 @@ function App() {
     if (!confirmed) return;
 
     setLoading(true);
-    setStatus('Transferring...');
+    setStatus("Transferring...");
     try {
       const result = await backendActor.transfer_icp(recipient, amountE8s);
-      if ('err' in result) {
+      if ("err" in result) {
         throw new Error(result.err);
       }
       setStatus(`Transfer successful. Block: ${result.ok}`);
@@ -1302,71 +1534,163 @@ function App() {
       }
       await loadAccount();
       setIsTransferOpen(false);
-      setRecipient('');
-      setTransferAmount('');
+      setRecipient("");
+      setTransferAmount("");
     } catch (error) {
-      setStatus('Transfer failed. Please try again.');
+      setStatus("Transfer failed. Please try again.");
     } finally {
       setLoading(false);
     }
   }
 
   return (
-    <main className="app-shell">
-      <section className="card hero-panel">
+    <main className={`app-shell ${identity ? "is-authenticated" : ""}`}>
+      <a className="skip-link" href="#vault-content">
+        Skip to content
+      </a>
+      <header className="app-header">
+        <a className="brand" href="#" aria-label="Seed Vault home">
+          <span className="brand-mark">
+            <VaultIcon type="shield" size={26} />
+          </span>
+          <span>
+            SEED<span className="brand-light">VAULT</span>
+            <small>YOUR PRIVATE RESERVE</small>
+          </span>
+        </a>
+        <nav aria-label="Main navigation">
+          <a
+            className="nav-active"
+            href={identity ? "#your-vault" : "#vault-content"}
+          >
+            <VaultIcon type="grid" size={16} /> My vault
+          </a>
+          <a href="#protection">Protection</a>
+          <a
+            href="https://github.com/dickhery/seed-vault"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Source code <span aria-hidden="true">↗</span>
+          </a>
+        </nav>
+        <div className="header-right">
+          <span className="network-label">
+            <span className="live-dot" /> Internet Computer
+          </span>
+          {identity && (
+            <button type="button" className="ghost-button" onClick={logout}>
+              <VaultIcon size={15} /> Lock vault
+            </button>
+          )}
+        </div>
+      </header>
+
+      <section className="hero-panel" id="vault-content">
         <div className="hero-copy">
           <div className="eyebrow-row">
-            <span className="eyebrow-pill">On-chain encrypted vault</span>
-            <span className="eyebrow-pill">Internet Identity sign-in</span>
-            <span className="eyebrow-pill">5 minute auto-clear</span>
+            <span className="eyebrow-pill">
+              <span className="live-dot" />
+              {identity
+                ? "AUTHENTICATED SESSION"
+                : "A PRIVATE PLACE FOR WHAT MATTERS"}
+            </span>
           </div>
-          <h1>Seed Vault</h1>
-          <p className="hero-lead">A simpler way to protect passwords and recovery phrases on the Internet Computer.</p>
+          <h1>
+            {identity ? (
+              <>
+                Your private
+                <br />
+                <em>reserve.</em>
+              </>
+            ) : (
+              <>
+                Your keys.
+                <br />
+                Your <em>peace of mind.</em>
+              </>
+            )}
+          </h1>
+          <p className="hero-lead">
+            {identity
+              ? "Your vault is open. Your secrets stay encrypted until you choose to reveal them."
+              : "A personal vault for recovery phrases, passwords, and the secrets you can’t afford to lose."}
+          </p>
           <p className="hero-description">
-            Seed Vault encrypts your secret in the browser with a vetKeys-derived key, stores only the encrypted
-            payload on chain, and reveals it only after you authenticate and approve the action. The interface below
-            walks new users through funding, saving, and safely revealing a secret step by step.
+            Encrypted on your device. Protected with Internet Identity.
+            <br className="desktop-break" /> Stored on the Internet Computer.
           </p>
           <div className="hero-actions">
             {identity ? (
               <>
-                <button type="button" onClick={() => scrollToSection('save-secret')}>
-                  Save a secret
+                <button
+                  type="button"
+                  onClick={() => scrollToSection("your-vault")}
+                >
+                  <VaultIcon /> Your encrypted vault{" "}
+                  <VaultIcon type="arrow" size={18} />
                 </button>
-                <button type="button" className="secondary-button" onClick={() => scrollToSection('fund-vault')}>
-                  Fund vault
-                </button>
-                <button type="button" className="ghost-button" onClick={logout}>
-                  Log out
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => scrollToSection("save-secret")}
+                >
+                  + Add a secret
                 </button>
               </>
             ) : (
               <>
-                <button type="button" onClick={login} disabled={!isSecureContext || !authReady}>
-                  {authReady ? 'Open with Internet Identity' : 'Preparing sign-in...'}
-                </button>
-                <a
-                  className="inline-link"
-                  href="https://github.com/dickhery/seed-vault"
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={login}
+                  disabled={!isSecureContext || !authReady}
                 >
-                  View the source code
+                  <VaultIcon size={18} />
+                  {authReady ? "Open your vault" : "Preparing sign-in…"}
+                  <VaultIcon type="arrow" size={18} />
+                </button>
+                <a className="inline-link" href="#protection">
+                  Explore the protection <span aria-hidden="true">↓</span>
                 </a>
               </>
             )}
           </div>
-          <div className="meta-row">
-            <span className="meta-chip">{identity ? 'Vault unlocked' : 'Vault locked'}</span>
-            <span className="meta-chip">{identityProviderLabel}</span>
-            {identity && (
-              <span className="meta-chip mono" title={principalText}>
-                Principal {truncateMiddle(principalText, 10)}
-              </span>
+          <p className="sign-in-note">
+            {identity ? (
+              <span className="mono">{truncateMiddle(principalText, 12)}</span>
+            ) : (
+              "Sign in with Internet Identity. No vault password to remember."
             )}
-          </div>
+          </p>
         </div>
-        <div className="hero-stats">
+        <VaultIllustration />
+      </section>
+
+      <section className="protection-strip" aria-label="Vault protection">
+        <div>
+          <VaultIcon type="shield" size={25} />
+          <span>
+            <strong>AES-256-GCM</strong>
+            <small>Authenticated encryption</small>
+          </span>
+        </div>
+        <div>
+          <VaultIcon type="key" size={25} />
+          <span>
+            <strong>Your identity. Your access.</strong>
+            <small>Keys delivered privately with vetKeys</small>
+          </span>
+        </div>
+        <div>
+          <VaultIcon size={25} />
+          <span>
+            <strong>Revealed only for a moment</strong>
+            <small>60-second clear · lock on tab leave</small>
+          </span>
+        </div>
+      </section>
+      {identity && (
+        <section className="hero-stats" aria-label="Vault overview">
           {overviewCards.map((card) => (
             <article key={card.label} className="stat-card">
               <p className="stat-label">{card.label}</p>
@@ -1374,19 +1698,40 @@ function App() {
               <p className="stat-note">{card.note}</p>
             </article>
           ))}
-        </div>
-      </section>
+        </section>
+      )}
+      {identity && Object.values(legacyItems).some(Boolean) && (
+        <section className="status-banner status-warning" role="alert">
+          <strong>Older encryption needs your attention</strong>
+          <p>
+            Reveal each item marked “Encryption upgrade needed” to re-encrypt it
+            with your identity-bound key. Rotate the original passwords or
+            recovery phrases: the older version used a predictable key.
+          </p>
+        </section>
+      )}
+      {legacyWarning && (
+        <section className="status-banner status-warning" role="alert">
+          <strong>Legacy encryption recovered</strong>
+          <p>
+            This item used an older, vulnerable encryption format. It has been
+            re-encrypted with your identity-bound key. Rotate the original
+            password or move funds to a new recovery phrase; re-encryption
+            cannot undo past exposure.
+          </p>
+        </section>
+      )}
 
       {status && (
         <section className={`status-banner status-${statusTone}`} role="status">
           <p className="status-title">
-            {statusTone === 'error'
-              ? 'Something needs attention'
-              : statusTone === 'success'
-                ? 'Action completed'
-                : statusTone === 'warning'
-                  ? 'Heads up'
-                  : 'Current status'}
+            {statusTone === "error"
+              ? "Something needs attention"
+              : statusTone === "success"
+                ? "Action completed"
+                : statusTone === "warning"
+                  ? "Heads up"
+                  : "Current status"}
           </p>
           <p>{status}</p>
         </section>
@@ -1394,19 +1739,22 @@ function App() {
 
       {showProcessingNotice && (
         <section className="processing-notice" role="status">
-          Processing can take up to 45 seconds because the app waits for secure key derivation and blockchain
-          confirmations. Keep this tab open until the status updates.
+          Processing can take up to 45 seconds because the app waits for secure
+          key derivation and blockchain confirmations. Keep this tab open until
+          the status updates.
         </section>
       )}
 
-      <section className="info-grid">
+      <section className="info-grid" id="protection">
         <article className="card info-card">
-          <p className="section-kicker">How to use the app</p>
-          <h2>Four straightforward steps</h2>
+          <p className="section-kicker">01 / THE PROCESS</p>
+          <h2>A little care. A lot of protection.</h2>
           <ol className="step-list">
             {APP_STEPS.map((step, index) => (
               <li key={step.title} className="step-item">
-                <span className="step-index">{String(index + 1).padStart(2, '0')}</span>
+                <span className="step-index">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
                 <div>
                   <h3>{step.title}</h3>
                   <p>{step.description}</p>
@@ -1416,8 +1764,8 @@ function App() {
           </ol>
         </article>
         <article className="card info-card">
-          <p className="section-kicker">What makes it safer</p>
-          <h2>Security details in plain language</h2>
+          <p className="section-kicker">02 / THE PROTECTION</p>
+          <h2>Private by construction.</h2>
           <ul className="bullet-list">
             {SAFETY_NOTES.map((note) => (
               <li key={note}>{note}</li>
@@ -1425,8 +1773,8 @@ function App() {
           </ul>
         </article>
         <article className="card info-card">
-          <p className="section-kicker">Before you begin</p>
-          <h2>Best practices for sensitive secrets</h2>
+          <p className="section-kicker">03 / YOUR PART</p>
+          <h2>Good security starts with you.</h2>
           <ul className="bullet-list">
             {PREP_CHECKLIST.map((item) => (
               <li key={item}>{item}</li>
@@ -1443,15 +1791,15 @@ function App() {
                 <p className="section-kicker">Step 1</p>
                 <h2>Fund your vault</h2>
                 <p className="section-description">
-                  Send ICP to your personal deposit account below. Seed Vault uses that balance for encryption,
-                  decryption, and ledger fees.
+                  Send ICP to your personal deposit account below. Seed Vault
+                  uses that balance for encryption, decryption, and ledger fees.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={loadAccount}
                 disabled={isRefreshing || loading}
-                className={`${isRefreshing ? 'button-loading' : ''}`}
+                className={`${isRefreshing ? "button-loading" : ""}`}
               >
                 Refresh vault
                 {isRefreshing && <span className="loading-spinner" />}
@@ -1461,7 +1809,11 @@ function App() {
             <div className="mini-stat-grid">
               <article className="mini-stat">
                 <span>Vault balance</span>
-                <strong>{accountDetails ? `${formatIcp(accountDetails.balance)} ICP` : 'Loading...'}</strong>
+                <strong>
+                  {accountDetails
+                    ? `${formatIcp(accountDetails.balance)} ICP`
+                    : "Loading..."}
+                </strong>
               </article>
               <article className="mini-stat">
                 <span>Canister cycles</span>
@@ -1472,59 +1824,78 @@ function App() {
             <div className="instruction-list">
               <p>1. Copy the deposit account ID.</p>
               <p>2. Send ICP from your wallet or exchange account.</p>
-              <p>3. Return here and refresh if the balance does not update automatically.</p>
+              <p>
+                3. Return here and refresh if the balance does not update
+                automatically.
+              </p>
             </div>
 
             <div className="account-box">
               <div>
                 <p className="field-label">Deposit account ID</p>
-                <p className="mono-block">{accountId || 'Computing your account ID...'}</p>
+                <p className="mono-block">
+                  {accountId || "Computing your account ID..."}
+                </p>
               </div>
               <button
                 type="button"
-                className={`copy-button ${copyStatus === 'Copied!' ? 'copied' : ''}`}
+                className={`copy-button ${copyStatus === "Copied!" ? "copied" : ""}`}
                 onClick={async () => {
                   if (!isSecureContext) {
-                    setStatus('Copy is only available over HTTPS or localhost.');
+                    setStatus(
+                      "Copy is only available over HTTPS or localhost.",
+                    );
                     return;
                   }
                   if (!accountId) {
-                    setStatus('Account ID is still computing. Please try again.');
+                    setStatus(
+                      "Account ID is still computing. Please try again.",
+                    );
                     return;
                   }
 
                   try {
                     await navigator.clipboard.writeText(accountId);
-                    setCopyStatus('Copied!');
-                    setTimeout(() => setCopyStatus(''), 2000);
+                    setCopyStatus("Copied!");
+                    setTimeout(() => setCopyStatus(""), 2000);
                   } catch (_) {
-                    setStatus('Unable to copy the account ID right now. Please try again.');
+                    setStatus(
+                      "Unable to copy the account ID right now. Please try again.",
+                    );
                   }
                 }}
               >
-                {copyStatus || 'Copy account ID'}
+                {copyStatus || "Copy account ID"}
               </button>
             </div>
 
             <details className="info-details">
               <summary>Pricing and balance notes</summary>
               <div className="details-stack">
-                <p className="muted">A 0.0001 ICP ledger fee is reserved for each charge.</p>
                 <p className="muted">
-                  Estimated secure action cost: {estimatedCost ? `~${estimatedCost} ICP` : 'loading...'}
+                  A 0.0001 ICP ledger fee is reserved for each charge.
                 </p>
                 <p className="muted">
-                  Last pricing refresh:{' '}
-                  {estimateTimestamp ? new Date(estimateTimestamp).toLocaleString() : 'not yet updated'}
+                  Estimated secure action cost:{" "}
+                  {estimatedCost ? `~${estimatedCost} ICP` : "loading..."}
                 </p>
                 <p className="muted">
-                  Costs adjust with current ICP pricing, so it is normal for the estimate to change over time.
+                  Last pricing refresh:{" "}
+                  {estimateTimestamp
+                    ? new Date(estimateTimestamp).toLocaleString()
+                    : "not yet updated"}
+                </p>
+                <p className="muted">
+                  Costs adjust with the CMC conversion rate, so it is normal for
+                  the estimate to change over time.
                 </p>
                 {usingFallbackPricing && (
-                  <p className={isLocalEnvironment ? 'status' : 'status warning'}>
+                  <p
+                    className={isLocalEnvironment ? "status" : "status warning"}
+                  >
                     {isLocalEnvironment
-                      ? 'Local development uses a conservative estimate because the local replica cannot query the mainnet XRC canister.'
-                      : 'Live exchange data is temporarily unavailable. Refresh before paying if you want the newest estimate.'}
+                      ? "Local development uses a conservative estimate because the local replica cannot query mainnet pricing."
+                      : "Live exchange data is temporarily unavailable. Refresh before paying if you want the newest estimate."}
                   </p>
                 )}
               </div>
@@ -1549,8 +1920,9 @@ function App() {
                 <p>
                   {paymentPrompt.message || (
                     <>
-                      Please transfer at least <strong>{formatIcp(paymentPrompt.required)} ICP</strong> to the
-                      deposit account above.
+                      Please transfer at least{" "}
+                      <strong>{formatIcp(paymentPrompt.required)} ICP</strong>{" "}
+                      to the deposit account above.
                     </>
                   )}
                 </p>
@@ -1562,7 +1934,7 @@ function App() {
                     setIsWaiting(false);
                     waitingRef.current = false;
                     setPaymentPrompt(null);
-                    setStatus('Payment cancelled by user.');
+                    setStatus("Payment cancelled by user.");
                   }}
                   disabled={!isWaiting}
                 >
@@ -1597,7 +1969,10 @@ function App() {
                     />
                   </label>
                   <div className="action-row">
-                    <button type="submit" disabled={loading || !recipient || !transferAmount}>
+                    <button
+                      type="submit"
+                      disabled={loading || !recipient || !transferAmount}
+                    >
                       Send ICP
                     </button>
                     <button
@@ -1605,9 +1980,9 @@ function App() {
                       className="ghost-button"
                       onClick={() => {
                         setIsTransferOpen(false);
-                        setRecipient('');
-                        setTransferAmount('');
-                        setStatus('');
+                        setRecipient("");
+                        setTransferAmount("");
+                        setStatus("");
                       }}
                       disabled={loading}
                     >
@@ -1625,7 +2000,8 @@ function App() {
                 <p className="section-kicker">Step 2</p>
                 <h2>Save a new secret</h2>
                 <p className="section-description">
-                  Add a clear label and the secret you want to protect. Passwords, passphrases, and recovery phrases can each be up to
+                  Add a clear label and the secret you want to protect.
+                  Passwords, passphrases, and recovery phrases can each be up to
                   {` ${MAX_SEED_CHARS} `}
                   characters, and you can attach one image up to 1 MB.
                 </p>
@@ -1642,41 +2018,68 @@ function App() {
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Personal Ledger recovery"
                 />
-                <p className="helper-copy">{name.length}/{MAX_SEED_NAME_CHARS} characters</p>
+                <p className="helper-copy">
+                  {name.length}/{MAX_SEED_NAME_CHARS} characters
+                </p>
                 {name.length > MAX_SEED_NAME_CHARS && (
-                  <p className="status error">Name exceeds {MAX_SEED_NAME_CHARS} characters.</p>
+                  <p className="status error">
+                    Name exceeds {MAX_SEED_NAME_CHARS} characters.
+                  </p>
                 )}
               </label>
               <label>
                 Secret, password, or recovery phrase
                 <textarea
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  className={showDraft ? "" : "masked-draft"}
                   required
                   maxLength={MAX_SEED_CHARS}
                   value={phrase}
                   onChange={(e) => setPhrase(e.target.value)}
                   placeholder="Enter a password, seed phrase, passphrase, or another sensitive secret"
                 />
-                <p className="helper-copy">{phrase.length}/{MAX_SEED_CHARS} characters</p>
+                <button
+                  className="ghost-button draft-toggle"
+                  type="button"
+                  onClick={() => setShowDraft(!showDraft)}
+                >
+                  {showDraft ? "Mask entry" : "Show entry"}
+                </button>
+                <p className="helper-copy">
+                  {phrase.length}/{MAX_SEED_CHARS} characters
+                </p>
                 <p className="status warning">
-                  Secrets are stored exactly as entered, so double-check capitalization, spaces, and symbols before saving.
+                  Secrets are stored exactly as entered, so double-check
+                  capitalization, spaces, and symbols before saving.
                 </p>
               </label>
               <label>
                 Optional image attachment (max 1 MB)
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (!file) {
                       setImageFile(null);
-                      setImagePreviewName('');
+                      setImagePreviewName("");
                       return;
                     }
-                    if (file.size > 1_048_576) {
-                      setStatus('Image too large. Max size is 1MB.');
+                    if (
+                      !["image/png", "image/jpeg", "image/webp"].includes(
+                        file.type,
+                      )
+                    ) {
+                      setStatus("Choose a PNG, JPEG, or WebP image.");
+                      return;
+                    }
+                    if (file.size > 1_048_540) {
+                      setStatus("Image too large. Max size is 1MB.");
                       setImageFile(null);
-                      setImagePreviewName('');
+                      setImagePreviewName("");
                       return;
                     }
                     const reader = new FileReader();
@@ -1689,12 +2092,22 @@ function App() {
                     reader.readAsArrayBuffer(file);
                   }}
                 />
-                {imagePreviewName && <p className="helper-copy">Selected image: {imagePreviewName}</p>}
+                {imagePreviewName && (
+                  <p className="helper-copy">
+                    Selected image: {imagePreviewName}
+                  </p>
+                )}
               </label>
               <button
                 type="submit"
-                disabled={!name || !phrase || name.length > MAX_SEED_NAME_CHARS || isAddingSeed || loading}
-                className={isAddingSeed ? 'button-loading' : ''}
+                disabled={
+                  !name ||
+                  !phrase ||
+                  name.length > MAX_SEED_NAME_CHARS ||
+                  isAddingSeed ||
+                  loading
+                }
+                className={isAddingSeed ? "button-loading" : ""}
               >
                 Encrypt and save
                 {isAddingSeed && <span className="loading-spinner" />}
@@ -1702,293 +2115,375 @@ function App() {
             </form>
           </section>
 
-          <section className="card vault-panel">
+          <section className="card vault-panel" id="your-vault">
             <div className="section-heading">
               <div>
                 <p className="section-kicker">Step 3</p>
                 <h2>Your encrypted vault</h2>
                 <p className="section-description">
-                  Each label below is stored encrypted and stays hidden until you choose to reveal it.
+                  Secrets are encrypted. Labels are visible to the service; use
+                  labels without sensitive information.
                 </p>
               </div>
-              <span className="meta-chip">{seedNames.length} item{seedNames.length === 1 ? '' : 's'}</span>
+              <span className="meta-chip">
+                {seedNames.length} item{seedNames.length === 1 ? "" : "s"}
+              </span>
             </div>
 
+            <label className="vault-search">
+              <span className="field-label">Find a secret</span>
+              <input
+                type="search"
+                placeholder="Search your labels…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </label>
             {loading ? (
               <p className="muted">Loading your vault...</p>
             ) : seedNames.length === 0 ? (
               <div className="empty-state">
                 <h3>Your vault is empty</h3>
                 <p>Save your first encrypted secret to see it here.</p>
-                <button type="button" onClick={() => scrollToSection('save-secret')}>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection("save-secret")}
+                >
                   Save your first secret
                 </button>
               </div>
             ) : (
               <ul className="seed-list">
-                {seedNames.map((seedName) => (
-                  <li key={seedName} className="vault-item">
-                    <div className="seed-row">
-                      <div className="seed-body">
-                        <div className="seed-header">
-                          <div>
-                            <p className="seed-name">{seedName}</p>
-                            <div className="meta-row compact">
-                              <span className="meta-chip">Encrypted</span>
-                              {hasImages[seedName] && <span className="meta-chip">Image attached</span>}
-                              {decryptedSeeds[seedName] && seedExpirations[seedName] > nowTs && (
-                                <span className="meta-chip accent">Currently revealed</span>
+                {seedNames
+                  .filter((seedName) =>
+                    seedName.toLowerCase().includes(search.toLowerCase()),
+                  )
+                  .map((seedName) => (
+                    <li key={seedName} className="vault-item">
+                      <div className="seed-row">
+                        <div className="seed-body">
+                          <div className="seed-header">
+                            <div>
+                              <p className="seed-name">
+                                <VaultIcon size={18} />
+                                {seedName}
+                              </p>
+                              <div className="meta-row compact">
+                                <span className="meta-chip">
+                                  {decryptedSeeds[seedName]
+                                    ? "In memory · auto-clears"
+                                    : "Encrypted at rest"}
+                                </span>
+                                {hasImages[seedName] && (
+                                  <span className="meta-chip">
+                                    Image attached
+                                  </span>
+                                )}
+                                {legacyItems[seedName] && (
+                                  <span className="meta-chip accent">
+                                    Encryption upgrade needed
+                                  </span>
+                                )}
+                                {decryptedSeeds[seedName] &&
+                                  seedExpirations[seedName] > nowTs && (
+                                    <span className="meta-chip accent">
+                                      Currently revealed
+                                    </span>
+                                  )}
+                              </div>
+                            </div>
+                            <div className="seed-actions">
+                              {!decryptedSeeds[seedName] && (
+                                <button
+                                  type="button"
+                                  onClick={() => decryptAllForSeed(seedName)}
+                                  disabled={
+                                    decryptingSeeds[seedName] ||
+                                    loading ||
+                                    deletingSeeds[seedName]
+                                  }
+                                  className={
+                                    decryptingSeeds[seedName]
+                                      ? "button-loading"
+                                      : ""
+                                  }
+                                >
+                                  {hasImages[seedName]
+                                    ? "Reveal secret & image"
+                                    : "Reveal secret"}
+                                  {decryptingSeeds[seedName] && (
+                                    <span className="loading-spinner" />
+                                  )}
+                                </button>
                               )}
+                              {!hasImages[seedName] && (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => setAddingImageFor(seedName)}
+                                  disabled={loading}
+                                >
+                                  Add image
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => deleteSeed(seedName)}
+                                disabled={
+                                  decryptingSeeds[seedName] ||
+                                  deletingSeeds[seedName] ||
+                                  loading
+                                }
+                                className={`delete-button ${deletingSeeds[seedName] ? "button-loading" : ""}`}
+                              >
+                                Delete
+                                {deletingSeeds[seedName] && (
+                                  <span className="loading-spinner" />
+                                )}
+                              </button>
                             </div>
                           </div>
-                          <div className="seed-actions">
-                            {!decryptedSeeds[seedName] && (
-                              <button
-                                type="button"
-                                onClick={() => decryptAllForSeed(seedName)}
-                                disabled={decryptingSeeds[seedName] || loading || deletingSeeds[seedName]}
-                                className={decryptingSeeds[seedName] ? 'button-loading' : ''}
-                              >
-                                {hasImages[seedName] ? 'Reveal secret & image' : 'Reveal secret'}
-                                {decryptingSeeds[seedName] && <span className="loading-spinner" />}
-                              </button>
+
+                          {decryptedSeeds[seedName] &&
+                          seedExpirations[seedName] > nowTs ? (
+                            <div className="revealed-panel">
+                              <p className="seed-phrase">
+                                {hiddenSeeds[seedName]
+                                  ? "••••••••••••••••••••••••••"
+                                  : decryptedSeeds[seedName]}
+                              </p>
+                              <p className="helper-copy">
+                                Auto-clear in{" "}
+                                {Math.max(
+                                  0,
+                                  Math.floor(
+                                    (seedExpirations[seedName] - nowTs) / 1000,
+                                  ),
+                                )}
+                                s
+                              </p>
+                              <div className="phrase-controls">
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => clearDecryptedSeed(seedName)}
+                                >
+                                  Lock item
+                                </button>
+                                <button
+                                  type="button"
+                                  className="hide-button"
+                                  onClick={() =>
+                                    setHiddenSeeds((prev) => ({
+                                      __proto__: null,
+                                      ...prev,
+                                      [seedName]: !prev[seedName],
+                                    }))
+                                  }
+                                >
+                                  {hiddenSeeds[seedName]
+                                    ? "Reveal text"
+                                    : "Hide text"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`copy-button ${copyStatuses[seedName] === "Copied!" ? "copied" : ""}`}
+                                  onClick={async () => {
+                                    if (hiddenSeeds[seedName]) {
+                                      setStatus(
+                                        "Reveal the secret before copying.",
+                                      );
+                                      return;
+                                    }
+
+                                    if (!isSecureContext) {
+                                      setStatus(
+                                        "Copy is only available over HTTPS or localhost.",
+                                      );
+                                      return;
+                                    }
+
+                                    const confirmed = window.confirm(
+                                      "Warning: Copying exposes the revealed secret to your clipboard and other apps or extensions may read it. Only continue on a trusted device.",
+                                    );
+                                    if (!confirmed) {
+                                      setStatus("Copy cancelled.");
+                                      return;
+                                    }
+
+                                    try {
+                                      await navigator.clipboard.writeText(
+                                        decryptedSeeds[seedName],
+                                      );
+                                      setCopyStatuses((prev) => ({
+                                        __proto__: null,
+                                        ...prev,
+                                        [seedName]: "Copied!",
+                                      }));
+                                      setTimeout(
+                                        () =>
+                                          setCopyStatuses((prev) => ({
+                                            __proto__: null,
+                                            ...prev,
+                                            [seedName]: "",
+                                          })),
+                                        2000,
+                                      );
+                                      setTimeout(() => {
+                                        navigator.clipboard
+                                          .writeText("")
+                                          .catch(() => {});
+                                      }, 5000);
+                                    } catch (_) {
+                                      setStatus(
+                                        "Failed to copy. Please try again.",
+                                      );
+                                    }
+                                  }}
+                                >
+                                  {copyStatuses[seedName] || "Copy secret"}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="vault-note">
+                              This item is safely encrypted and hidden. Reveal
+                              it only when you need to use it.
+                            </p>
+                          )}
+
+                          {decryptedImages[seedName] &&
+                            !hiddenSeeds[seedName] && (
+                              <div className="image-preview">
+                                <p className="helper-copy">
+                                  Decrypted image preview
+                                </p>
+                                <img
+                                  src={decryptedImages[seedName]}
+                                  alt={`Seed ${seedName} attachment`}
+                                  onClick={() =>
+                                    setEnlargedImage(decryptedImages[seedName])
+                                  }
+                                />
+                              </div>
                             )}
-                            {!hasImages[seedName] && (
-                              <button
-                                type="button"
-                                className="secondary-button"
-                                onClick={() => setAddingImageFor(seedName)}
-                                disabled={loading}
-                              >
-                                Add image
-                              </button>
-                            )}
+                        </div>
+                      </div>
+
+                      {addingImageFor === seedName && (
+                        <div className="callout callout-inline">
+                          <p className="muted">
+                            Attach an image to "{seedName}" (max 1 MB)
+                          </p>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) {
+                                setPendingImageFile(null);
+                                return;
+                              }
+                              if (
+                                ![
+                                  "image/png",
+                                  "image/jpeg",
+                                  "image/webp",
+                                ].includes(file.type)
+                              ) {
+                                setStatus("Choose a PNG, JPEG, or WebP image.");
+                                return;
+                              }
+                              if (file.size > 1_048_540) {
+                                setStatus("Image too large. Max size is 1MB.");
+                                setPendingImageFile(null);
+                                return;
+                              }
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                if (reader.result) {
+                                  setPendingImageFile(
+                                    new Uint8Array(reader.result),
+                                  );
+                                }
+                              };
+                              reader.readAsArrayBuffer(file);
+                            }}
+                          />
+                          <div className="action-row">
                             <button
                               type="button"
-                              onClick={() => deleteSeed(seedName)}
-                              disabled={decryptingSeeds[seedName] || deletingSeeds[seedName] || loading}
-                              className={`delete-button ${deletingSeeds[seedName] ? 'button-loading' : ''}`}
+                              onClick={() => addImageToSeed(seedName)}
+                              disabled={loading}
                             >
-                              Delete
-                              {deletingSeeds[seedName] && <span className="loading-spinner" />}
+                              Save image
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              onClick={() => {
+                                setAddingImageFor(null);
+                                setPendingImageFile(null);
+                              }}
+                              disabled={loading}
+                            >
+                              Cancel
                             </button>
                           </div>
                         </div>
-
-                        {decryptedSeeds[seedName] && seedExpirations[seedName] > nowTs ? (
-                          <div className="revealed-panel">
-                            <p className="seed-phrase">
-                              {hiddenSeeds[seedName] ? '••••••••••••••••••••••••••' : decryptedSeeds[seedName]}
-                            </p>
-                            <p className="helper-copy">
-                              Auto-clear in {Math.max(0, Math.floor((seedExpirations[seedName] - nowTs) / 1000))}s
-                            </p>
-                            <div className="phrase-controls">
-                              <button
-                                type="button"
-                                className="hide-button"
-                                onClick={() =>
-                                  setHiddenSeeds((prev) => ({ ...prev, [seedName]: !prev[seedName] }))
-                                }
-                              >
-                                {hiddenSeeds[seedName] ? 'Reveal text' : 'Hide text'}
-                              </button>
-                              <button
-                                type="button"
-                                className="secondary-button"
-                                onClick={async () => {
-                                  const togglingOn = !showEncrypted[seedName];
-                                  if (togglingOn && !encryptedSnapshots[seedName]) {
-                                    try {
-                                      const seedResult = await backendActor.get_seed_cipher(seedName);
-                                      if ('err' in seedResult) throw new Error(seedResult.err);
-                                      const [seedCipher, seedIv] = seedResult.ok;
-                                      const seedCipherBase64 = bytesToBase64(seedCipher);
-                                      const seedIvBase64 = bytesToBase64(seedIv);
-
-                                      let imageSnapshot = null;
-                                      if (hasImages[seedName]) {
-                                        const imageResult = await backendActor.get_image_cipher(seedName);
-                                        if ('err' in imageResult) throw new Error(imageResult.err);
-                                        const [imageCipher, imageIv] = imageResult.ok;
-                                        if (imageCipher?.length > 0 && imageIv?.length > 0) {
-                                          const imageCipherBase64 = bytesToBase64(imageCipher);
-                                          const imageIvBase64 = bytesToBase64(imageIv);
-                                          imageSnapshot = { cipher: imageCipherBase64, iv: imageIvBase64 };
-                                        }
-                                      }
-
-                                      setEncryptedSnapshots((prev) => ({
-                                        ...prev,
-                                        [seedName]: {
-                                          seed: { cipher: seedCipherBase64, iv: seedIvBase64 },
-                                          image: imageSnapshot,
-                                        },
-                                      }));
-                                    } catch (error) {
-                                      const message = error?.message || 'Unknown error';
-                                      setStatus(`Failed to fetch encrypted data: ${message}`);
-                                      return;
-                                    }
-                                  }
-
-                                  setShowEncrypted((prev) => ({
-                                    ...prev,
-                                    [seedName]: !prev[seedName],
-                                  }));
-                                }}
-                              >
-                                {showEncrypted[seedName] ? 'Hide ciphertext' : 'Show ciphertext'}
-                              </button>
-                              <button
-                                type="button"
-                                className={`copy-button ${copyStatuses[seedName] === 'Copied!' ? 'copied' : ''}`}
-                                onClick={async () => {
-                                  if (hiddenSeeds[seedName]) {
-                                    setStatus('Reveal the secret before copying.');
-                                    return;
-                                  }
-
-                                  if (!isSecureContext) {
-                                    setStatus('Copy is only available over HTTPS or localhost.');
-                                    return;
-                                  }
-
-                                  const confirmed = window.confirm(
-                                    'Warning: Copying exposes the revealed secret to your clipboard and other apps or extensions may read it. Only continue on a trusted device.',
-                                  );
-                                  if (!confirmed) {
-                                    setStatus('Copy cancelled.');
-                                    return;
-                                  }
-
-                                  try {
-                                    await navigator.clipboard.writeText(decryptedSeeds[seedName]);
-                                    setCopyStatuses((prev) => ({ ...prev, [seedName]: 'Copied!' }));
-                                    setTimeout(
-                                      () => setCopyStatuses((prev) => ({ ...prev, [seedName]: '' })),
-                                      2000,
-                                    );
-                                    setTimeout(() => {
-                                      navigator.clipboard.writeText('').catch(() => {});
-                                    }, 5000);
-                                  } catch (_) {
-                                    setStatus('Failed to copy. Please try again.');
-                                  }
-                                }}
-                              >
-                                {copyStatuses[seedName] || 'Copy secret'}
-                              </button>
-                            </div>
-                            {showEncrypted[seedName] && encryptedSnapshots[seedName] && (
-                              <div className="encrypted-view">
-                                <p className="muted">
-                                  This section shows the encrypted payload that lives on chain. The readable secret
-                                  above still depends on your Internet Identity and vetKeys-derived decryption flow.
-                                </p>
-                                <p className="muted">Cipher (base64): {encryptedSnapshots[seedName].seed?.cipher}</p>
-                                <p className="muted">IV (base64): {encryptedSnapshots[seedName].seed?.iv}</p>
-                                {encryptedSnapshots[seedName].image && (
-                                  <>
-                                    <p className="muted">Image cipher (base64): {encryptedSnapshots[seedName].image.cipher}</p>
-                                    <p className="muted">Image IV (base64): {encryptedSnapshots[seedName].image.iv}</p>
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <p className="vault-note">
-                            This item is safely encrypted and hidden. Reveal it only when you need to use it.
-                          </p>
-                        )}
-
-                        {decryptedImages[seedName] && !hiddenSeeds[seedName] && (
-                          <div className="image-preview">
-                            <p className="helper-copy">Decrypted image preview</p>
-                            <img
-                              src={decryptedImages[seedName]}
-                              alt={`Seed ${seedName} attachment`}
-                              onClick={() => setEnlargedImage(decryptedImages[seedName])}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {addingImageFor === seedName && (
-                      <div className="callout callout-inline">
-                        <p className="muted">Attach an image to "{seedName}" (max 1 MB)</p>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) {
-                              setPendingImageFile(null);
-                              return;
-                            }
-                            if (file.size > 1_048_576) {
-                              setStatus('Image too large. Max size is 1MB.');
-                              setPendingImageFile(null);
-                              return;
-                            }
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              if (reader.result) {
-                                setPendingImageFile(new Uint8Array(reader.result));
-                              }
-                            };
-                            reader.readAsArrayBuffer(file);
-                          }}
-                        />
-                        <div className="action-row">
-                          <button type="button" onClick={() => addImageToSeed(seedName)} disabled={loading}>
-                            Save image
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            onClick={() => {
-                              setAddingImageFor(null);
-                              setPendingImageFile(null);
-                            }}
-                            disabled={loading}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </li>
-                ))}
+                      )}
+                    </li>
+                  ))}
               </ul>
             )}
           </section>
         </div>
       ) : (
-        <section className="card welcome-panel">
-          <div className="welcome-copy">
-            <p className="section-kicker">What new users will see</p>
-            <h2>A friendlier first run</h2>
-            <p>
-              After sign-in, the app explains where to send ICP, what each action costs, and how long revealed
-              secrets stay visible. You do not need a separate Seed Vault password because Internet Identity handles
-              authentication for you.
-            </p>
+        <section className="welcome-panel">
+          <div>
+            <p className="section-kicker">A RESERVE, NOT YOUR ONLY BACKUP</p>
+            <h2>
+              Keep an offline copy.
+              <br />
+              Keep your peace of mind.
+            </h2>
           </div>
-          <div className="welcome-grid">
-            {GUEST_FEATURES.map((feature) => (
-              <article key={feature.title} className="preview-card">
-                <h3>{feature.title}</h3>
-                <p>{feature.description}</p>
-              </article>
-            ))}
-          </div>
+          <p>
+            Use a trusted device, keep an offline backup, and start with a small
+            deposit. Seed Vault protects stored secrets; it cannot protect a
+            compromised browser or recover a lost Internet Identity.
+          </p>
         </section>
       )}
+      <footer className="app-footer">
+        <span className="brand-footer">
+          <VaultIcon type="shield" size={18} /> SEED VAULT
+        </span>
+        <span>Built on the Internet Computer · Open source</span>
+        <a
+          href="https://github.com/dickhery/seed-vault/blob/main/SECURITY.md"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Security & limitations ↗
+        </a>
+      </footer>
       {enlargedImage && (
-        <div className="modal" onClick={() => setEnlargedImage(null)}>
+        <div
+          className="modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Decrypted image"
+          onClick={() => setEnlargedImage(null)}
+        >
+          <button
+            type="button"
+            className="modal-close"
+            autoFocus
+            onClick={() => setEnlargedImage(null)}
+          >
+            Close preview
+          </button>
           <img src={enlargedImage} alt="Enlarged view" />
         </div>
       )}

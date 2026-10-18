@@ -1,14 +1,12 @@
 import Array "mo:base/Array";
 import Blob "mo:base/Blob";
 import Char "mo:base/Char";
-import Debug "mo:base/Debug";
 import Error "mo:base/Error";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Nat "mo:base/Nat";
 import Int "mo:base/Int";
 import Nat8 "mo:base/Nat8";
 import Nat64 "mo:base/Nat64";
-import Nat32 "mo:base/Nat32";
 import Principal "mo:base/Principal";
 import Result "mo:base/Result";
 import Text "mo:base/Text";
@@ -26,7 +24,12 @@ persistent actor Self {
   // ICP ledger (ICRC-1) types
   type Account = { owner : Principal; subaccount : ?Blob };
   type TransferError = {
-    #InsufficientFunds;
+    #InsufficientFunds : { balance : Nat };
+    #BadBurn : { min_burn_amount : Nat };
+    #TooOld;
+    #CreatedInFuture : { ledger_time : Nat64 };
+    #Duplicate : { duplicate_of : Nat };
+    #TemporarilyUnavailable;
     #BadFee : { expected_fee : Nat };
     #GenericError : { error_code : Nat; message : Text };
   };
@@ -93,6 +96,8 @@ persistent actor Self {
     withdraw : CyclesWithdrawArgs -> async CyclesWithdrawResult;
   };
 
+  // Legacy stable bindings below are retained verbatim for upgrade compatibility.
+  // New pricing and conversion paths use transient cycleService instead.
   let IC : VetKdApi = actor "aaaaa-aa";
   // Ledger actor reference recreated per call to avoid stable-type compatibility issues across upgrades.
   private func ledger() : Ledger = actor ("ryjl3-tyaaa-aaaaa-aaaba-cai") : Ledger;
@@ -134,6 +139,55 @@ persistent actor Self {
   let MINT_MEMO : Blob = Blob.fromArray([77, 73, 78, 84, 0, 0, 0, 0]); // "MINT\00\00\00\00"
   let CMC : CyclesMintingCanister = actor (Principal.toText(CMC_PRINCIPAL));
 
+  type NotifyTopUpError = {
+    #Refunded : { reason : Text; block_index : ?Nat64 };
+    #Processing; #TransactionTooOld : Nat64; #InvalidTransaction : Text;
+    #Other : { error_code : Nat64; error_message : Text };
+  };
+  transient let cycleService : actor {
+    get_icp_xdr_conversion_rate : shared query () -> async {
+      data : { timestamp_seconds : Nat64; xdr_permyriad_per_icp : Nat64 };
+      hash_tree : Blob; certificate : Blob;
+    };
+    notify_top_up : { block_index : Nat64; canister_id : Principal } -> async { #Ok : Nat; #Err : NotifyTopUpError };
+  } = actor "rkp4c-7iaaa-aaaaa-aaaca-cai";
+  transient var pricingInFlight = false;
+  transient var conversionInFlight = false;
+  transient var pendingCallers : Trie.Trie<Principal, Bool> = Trie.empty();
+  var pendingTopUpBlock : ?Nat64 = null;
+  var lastConversionAttempt : Int = 0;
+
+  private func requireAuthenticated(caller : Principal) : async* () {
+    if (Principal.isAnonymous(caller)) throw Error.reject("Sign in with Internet Identity first.");
+  };
+
+  private func acquire(caller : Principal) : async* () {
+    await* requireAuthenticated(caller);
+    if (Trie.find(pendingCallers, callerKey(caller), Principal.equal) != null) {
+      throw Error.reject("Another vault operation is in progress. Please wait.");
+    };
+    let (updated, _) = Trie.put(pendingCallers, callerKey(caller), Principal.equal, true);
+    pendingCallers := updated;
+  };
+
+  private func release(caller : Principal) {
+    let (updated, _) = Trie.remove(pendingCallers, callerKey(caller), Principal.equal);
+    pendingCallers := updated;
+  };
+
+  private func validateTransport(key : Blob) : async* () {
+    if (key.size() != 48) throw Error.reject("Invalid transport public key length.");
+    if (ExperimentalCycles.balance() < 1_000_000_000_000 + DERIVE_CYCLE_COST) {
+      throw Error.reject("Vault cycle reserve is low. Please retry after a top-up.");
+    };
+  };
+
+  private func validEnvelope(cipher : Blob, iv : Blob, maximum : Nat) : Bool {
+    let bytes = Blob.toArray(cipher);
+    iv.size() == 12 and bytes.size() >= 20 and bytes.size() <= maximum and
+      bytes[0] == 83 and bytes[1] == 86 and bytes[2] == 50 and bytes[3] == 0
+  };
+
   type Seed = {
     name : Text;
     seed_cipher : Blob;
@@ -143,23 +197,23 @@ persistent actor Self {
   };
 
   // Legacy storage (name, seed_cipher, seed_iv) preserved for upgrade compatibility.
-  stable var seedsByOwner : [(Principal, [(Text, Blob, Blob)])] = [];
+  var seedsByOwner : [(Principal, [(Text, Blob, Blob)])] = [];
   // Current storage mapping owner -> list of seeds (including optional images).
-  stable var seedsByOwnerV2 : [(Principal, [Seed])] = [];
+  var seedsByOwnerV2 : [(Principal, [Seed])] = [];
   // Remember the last successful XRC XDR/ICP rate so pricing stays fresh even if a later call fails.
-  stable var last_xdr_per_icp_rate : Nat = 0;
+  var last_xdr_per_icp_rate : Nat = 0;
   // Track when pricing was last refreshed so the frontend can present a meaningful timestamp and we can
   // throttle exchange-rate lookups to avoid unnecessary XRC calls.
-  stable var last_xdr_refresh_ns : Int = 0;
+  var last_xdr_refresh_ns : Int = 0;
   // Whether the most recent pricing refresh had to rely on the fallback rate instead of a live XRC response.
-  stable var last_pricing_fallback_used : Bool = false;
+  var last_pricing_fallback_used : Bool = false;
   // Track per-user operation counts for rate limiting.
-  stable var userOps : Trie.Trie<Principal, (Nat, Int)> = Trie.empty();
+  var userOps : Trie.Trie<Principal, (Nat, Int)> = Trie.empty();
   // Track aggregate operations across all callers to mitigate Sybil-style rate limit bypasses.
-  stable var globalOps : Nat = 0;
-  stable var globalResetNs : Int = 0;
+  var globalOps : Nat = 0;
+  var globalResetNs : Int = 0;
   // Persist per-user audit events (timestamp, description) for a short access history.
-  stable var auditLogs : Trie.Trie<Principal, [(Int, Text)]> = Trie.empty();
+  var auditLogs : Trie.Trie<Principal, [(Int, Text)]> = Trie.empty();
 
   // Loosen rate limits and shorten the reset window to reduce spurious rejections
   // during heavier usage (for example, when users add images and decrypt multiple
@@ -264,21 +318,30 @@ persistent actor Self {
     { key = principal; hash = Principal.hash(principal) }
   };
 
+  private func subtractFloor(a : Nat, b : Nat) : Nat {
+    Int.abs(Int.max(0, (a : Int) - b))
+  };
+
   private func audit(event : Text, caller : Principal) {
     let ts = Time.now();
-    Debug.print("[audit] " # event # " | caller=" # Principal.toText(caller) # " | ts=" # Int.toText(ts));
 
     let key = callerKey(caller);
     let existing = switch (Trie.find(auditLogs, key, Principal.equal)) {
-      case (?entries) { entries };
+      case (?entries) {
+        let start = if (entries.size() > 100) { subtractFloor(entries.size(), 100) } else { 0 };
+        Array.tabulate<(Int, Text)>(subtractFloor(entries.size(), start), func(i : Nat) : (Int, Text) { entries[start + i] })
+      };
       case null { [] };
     };
-    let updatedEntries = Array.append<(Int, Text)>(existing, [(ts, event)]);
+    let start = if (existing.size() >= 100) { subtractFloor(existing.size(), 99) } else { 0 };
+    let recent = Array.tabulate<(Int, Text)>(subtractFloor(existing.size(), start), func(i : Nat) : (Int, Text) { existing[start + i] });
+    let updatedEntries = Array.append<(Int, Text)>(recent, [(ts, event)]);
     let (newTrie, _) = Trie.put(auditLogs, key, Principal.equal, updatedEntries);
     auditLogs := newTrie;
   };
 
   private func checkRateLimit(caller : Principal) : Result.Result<(), Text> {
+    if (Principal.isAnonymous(caller)) return #err("Authentication required");
     let now = Time.now();
     let key = callerKey(caller);
 
@@ -286,7 +349,7 @@ persistent actor Self {
       globalOps := 0;
       globalResetNs := now;
     };
-    if (globalOps >= GLOBAL_RATE_LIMIT) {
+    if (globalOps >= 1_000) {
       let retryNs = RESET_INTERVAL - (now - globalResetNs);
       let retryMs = if (retryNs > 0) { retryNs / 1_000_000 } else { 0 };
       return #err(
@@ -301,7 +364,7 @@ persistent actor Self {
           let (updatedTrie, _) = Trie.put(userOps, key, Principal.equal, (1, now));
           userOps := updatedTrie;
           #ok(())
-        } else if (count >= RATE_LIMIT) {
+        } else if (count >= 60) {
           let retryNs = RESET_INTERVAL - (now - lastReset);
           let retryMs = if (retryNs > 0) { retryNs / 1_000_000 } else { 0 };
           #err("Rate limit exceeded. Try again in ~" # Int.toText(retryMs) # " ms.")
@@ -346,136 +409,30 @@ persistent actor Self {
     Blob.fromArray(padded)
   };
 
-  private func refreshXdrRate(force : Bool) : async { rate : Nat; fallback_used : Bool } {
+  private func refreshXdrRate(_force : Bool) : async { rate : Nat; fallback_used : Bool } {
     let now = Time.now();
-
-    if (not force and last_xdr_per_icp_rate != 0) {
-      let sinceLast = now - last_xdr_refresh_ns;
-
-      if (not last_pricing_fallback_used and sinceLast < PRICING_REFRESH_INTERVAL_NS) {
-        return { rate = last_xdr_per_icp_rate; fallback_used = last_pricing_fallback_used };
-      };
-
-      if (last_pricing_fallback_used and sinceLast < FALLBACK_RETRY_INTERVAL_NS) {
-        return { rate = last_xdr_per_icp_rate; fallback_used = true };
-      };
+    let cached = if (last_xdr_per_icp_rate > 0) { last_xdr_per_icp_rate } else { 1_000_000_000 };
+    if (pricingInFlight or (last_xdr_refresh_ns > 0 and now - last_xdr_refresh_ns < 900_000_000_000)) {
+      return { rate = cached; fallback_used = last_pricing_fallback_used or last_xdr_per_icp_rate == 0 };
     };
-
-    let request : XrcGetExchangeRateRequest = {
-      base_asset = { symbol = "ICP"; class_ = #Cryptocurrency };
-      quote_asset = { symbol = "XDR"; class_ = #FiatCurrency };
-      timestamp = null;
-    };
-    // Conservative fallback XDR/ICP (1 XDR per ICP) to overestimate cost when
-    // live pricing fails, preventing under-billing that could leave the
-    // canister without enough cycles to complete vetKD calls.
-    let fallback_rate : Nat = 1_000_000_000;
-    var balance = ExperimentalCycles.balance();
-    var fallbackUsed = false;
-
-    // If we're short on cycles for an XRC call but have ICP sitting in the default
-    // account, opportunistically convert a portion so we can avoid stale pricing.
-    if (balance < XRC_CALL_CYCLES) {
-      let selfPrincipal = Principal.fromActor(Self);
-      let defaultAccount : Account = { owner = selfPrincipal; subaccount = null };
-      let icpBalance = try {
-        await ledger().icrc1_balance_of(defaultAccount)
-      } catch (_) { 0 };
-
-      // Leave the transfer fee untouched so we can pay for the conversion itself.
-      if (icpBalance > ICP_TO_CYCLES_BUFFER_E8S) {
-        let convertible = icpBalance - ICP_TO_CYCLES_BUFFER_E8S;
-        switch (await convertToCycles(convertible)) {
-          case (#ok(())) {
-            balance := ExperimentalCycles.balance();
-          };
-          case (#err(_)) {};
-        };
-      };
-    };
-
-    let MIN_XRC_CYCLES : Nat = 1_000_000_000;
-    if (balance < MIN_XRC_CYCLES) {
-      let selfPrincipal = Principal.fromActor(Self);
-      let defaultAccount : Account = { owner = selfPrincipal; subaccount = null };
-      let icpBalance = try {
-        await ledger().icrc1_balance_of(defaultAccount)
-      } catch (_) { 0 };
-
-      if (icpBalance > ICP_TO_CYCLES_BUFFER_E8S) {
-        let convertible = icpBalance - ICP_TO_CYCLES_BUFFER_E8S;
-        switch (await convertToCycles(convertible)) {
-          case (#ok(())) {
-            balance := ExperimentalCycles.balance();
-          };
-          case (#err(_)) {};
-        };
-      };
-    };
-
-    var attempts : Nat = 0;
-    var rateResult : XrcGetExchangeRateResult = #Err("xrc not attempted");
-    label retries while (attempts < 5) {
-      let to_add = Nat.min(balance, XRC_CALL_CYCLES);
-      if (to_add < MIN_XRC_CYCLES) {
-        fallbackUsed := true;
-        break retries;
-      };
-
-      ExperimentalCycles.add(to_add);
-      let attempt = try {
-        await XRC.get_exchange_rate(request)
-      } catch (_) { #Err("xrc unavailable") };
-
-      switch (attempt) {
-        case (#Ok(_)) {
-          rateResult := attempt;
-          break retries;
-        };
-        case (#Err(_)) {
-          attempts += 1;
-          if (attempts >= 5) {
-            rateResult := attempt;
-            fallbackUsed := true;
-          };
-        };
-      };
-
-      balance := ExperimentalCycles.balance();
-    };
-
-    let rateNat : Nat = switch (rateResult) {
-      case (#Ok({ rate })) {
-        let r = Nat64.toNat(rate);
-        let accepted = if (last_xdr_per_icp_rate == 0) {
-          r
-        } else {
-          let lowerBound = (last_xdr_per_icp_rate * (100 - MAX_RATE_DEVIATION_PERCENT)) / 100;
-          let upperBound = (last_xdr_per_icp_rate * (100 + MAX_RATE_DEVIATION_PERCENT)) / 100;
-          if (r < lowerBound or r > upperBound) {
-            fallbackUsed := true;
-            last_xdr_per_icp_rate
-          } else {
-            r
-          }
-        };
-        last_xdr_per_icp_rate := accepted;
-        last_pricing_fallback_used := fallbackUsed;
-        last_xdr_refresh_ns := now;
-        accepted
-      };
-      case (#Err(_)) {
-        fallbackUsed := true;
-        let rateChoice = if (last_xdr_per_icp_rate > 0) { last_xdr_per_icp_rate } else { fallback_rate };
-        if (last_xdr_per_icp_rate == 0) {
-          last_xdr_per_icp_rate := rateChoice;
-        };
+    pricingInFlight := true;
+    last_xdr_refresh_ns := now;
+    try {
+        // Inter-canister query calls execute through consensus, so the CMC's
+      // response is authoritative here without browser-side certificate parsing.
+      let response = await cycleService.get_icp_xdr_conversion_rate();
+      let rate = Nat64.toNat(response.data.xdr_permyriad_per_icp) * 100_000;
+      if (rate == 0 or Nat64.toNat(response.data.timestamp_seconds) * 1_000_000_000 + 86_400_000_000_000 < Int.abs(now)) {
         last_pricing_fallback_used := true;
-        last_xdr_refresh_ns := now;
-        rateChoice
+        return { rate = cached; fallback_used = true };
       };
-    };
-    { rate = if (rateNat == 0) { 1 } else { rateNat }; fallback_used = fallbackUsed };
+      last_xdr_per_icp_rate := rate;
+      last_pricing_fallback_used := false;
+      { rate; fallback_used = false }
+    } catch (_) {
+      last_pricing_fallback_used := true;
+      { rate = cached; fallback_used = true }
+    } finally { pricingInFlight := false };
   };
 
   private func cyclesToIcp(cycles : Nat) : async { icp_e8s : Nat; fallback_used : Bool } {
@@ -485,16 +442,16 @@ persistent actor Self {
 
     let { rate; fallback_used } = await refreshXdrRate(false);
     let numerator : Nat = cycles * 100_000;
-    let baseCost = numerator / rate;
-    // Add a ~5% buffer to account for execution and rounding without meaningfully
+    let baseCost = ((numerator + rate) / rate);
+    // Add a 10% buffer to account for execution and rounding without meaningfully
     // overcharging the caller.
-    let buffered = (baseCost * 105) / 100;
+    let buffered = (baseCost * 110 + 99) / 100;
     { icp_e8s = buffered + ICP_TO_CYCLES_BUFFER_E8S; fallback_used };
   };
 
   private func operationCycles(operation : Text, count : Nat) : Nat {
     if (Text.equal(operation, "encrypt")) {
-      ENCRYPT_CYCLE_COST * count
+      1_000_000_000 * count
     } else if (Text.equal(operation, "decrypt")) {
       DECRYPT_CYCLE_COST * count
     } else if (Text.equal(operation, "derive")) {
@@ -512,93 +469,48 @@ persistent actor Self {
     }
   };
 
-  // Convert collected ICP into cycles by sending ICP to the CMC and notifying it,
-  // then withdrawing the minted cycles from the cycles ledger back into this canister.
-  private func convertToCycles(amount : Nat) : async Result.Result<(), Text> {
-    if (amount == 0) {
-      return #ok(());
-    };
-
-    let selfPrincipal = Principal.fromActor(Self);
-    let defaultAccount : Account = { owner = selfPrincipal; subaccount = null };
-    let balance = try {
-      await ledger().icrc1_balance_of(defaultAccount)
-    } catch (e) {
-      return #err("Unable to check canister balance: " # Error.message(e));
-    };
-
-    if (balance < amount + ICP_TRANSFER_FEE) {
-      return #err("Insufficient ICP in canister to convert to cycles");
-    };
-
-    let cmcAccount : Account = { owner = CMC_PRINCIPAL; subaccount = ?cmcSubaccount(selfPrincipal) };
-    let transferArgs : TransferArg = {
-      from_subaccount = null;
-      to = cmcAccount;
-      amount = amount;
-      fee = ?ICP_TRANSFER_FEE;
-      memo = ?MINT_MEMO;
-      created_at_time = null;
-    };
-
-    let transferResult = try {
-      await ledger().icrc1_transfer(transferArgs)
-    } catch (e) {
-      return #err("Failed to transfer to CMC: " # Error.message(e));
-    };
-
-    switch (transferResult) {
-      case (#Err(#InsufficientFunds)) { return #err("CMC transfer: insufficient funds") };
-      case (#Err(#BadFee({ expected_fee }))) {
-        return #err("CMC transfer: incorrect fee. Expected " # Nat.toText(expected_fee))
-      };
-      case (#Err(#GenericError({ message }))) {
-        return #err("CMC transfer error: " # message)
-      };
-      case (#Ok(blockIndex)) {
-        let notifyArgs : NotifyArg = { block_index = Nat64.fromNat(blockIndex) };
-        try {
-          await CMC.notify_mint_cycles(notifyArgs);
-
-          // Minted cycles land in the cycles ledger; withdraw them into this canister.
-          let ledgerAccount : CyclesLedgerAccount = { owner = selfPrincipal; subaccount = null };
-          let mintedBalance = try { await CYCLES_LEDGER.icrc1_balance_of(ledgerAccount) } catch (e) {
-            return #err("Cycles ledger unavailable: " # Error.message(e))
-          };
-
-          if (mintedBalance < CYCLES_WITHDRAW_FEE + 100_000_000) {
-            return #err("CMC notify succeeded but minted balance (" # Nat.toText(mintedBalance) # ") is not enough to withdraw")
-          };
-
-          let withdrawAmount = mintedBalance - CYCLES_WITHDRAW_FEE;
-          let beforeCycles = ExperimentalCycles.balance();
-          let withdrawResult = try {
-            await CYCLES_LEDGER.withdraw({
-              amount = withdrawAmount;
-              from_subaccount = null;
-              to = selfPrincipal;
-              created_at_time = null;
-            })
-          } catch (e) {
-            return #err("Cycles ledger withdraw failed: " # Error.message(e))
-          };
-
-          switch (withdrawResult) {
-            case (#Ok(_)) {
-              let afterCycles = ExperimentalCycles.balance();
-              if (afterCycles > beforeCycles) { #ok(()) } else {
-                #err("Cycles withdraw completed but canister cycles did not increase")
-              }
+  // Batch collected fees directly into execution cycles with CMC notify_top_up.
+  private func convertToCycles(_amount : Nat) : async Result.Result<(), Text> {
+    let now = Time.now();
+    if (conversionInFlight or now - lastConversionAttempt < 3_600_000_000_000) return #ok(());
+    conversionInFlight := true;
+    lastConversionAttempt := now;
+    try {
+        let selfPrincipal = Principal.fromActor(Self);
+      let block = switch (pendingTopUpBlock) {
+        case (?existing) { existing };
+        case null {
+          let balance = await ledger().icrc1_balance_of({ owner = selfPrincipal; subaccount = null });
+          // Batch conversions at >= 0.01 ICP instead of paying CMC and ledger
+          // fees after every derivation. Keep a refund reserve in the account.
+          if (balance < 2_000_000 + ICP_TRANSFER_FEE) return #ok(());
+          let amount = Nat.min(balance - 1_000_000 - ICP_TRANSFER_FEE, 100_000_000);
+          let transfer = await ledger().icrc1_transfer({
+            from_subaccount = null;
+            to = { owner = CMC_PRINCIPAL; subaccount = ?cmcSubaccount(selfPrincipal) };
+            amount; fee = ?ICP_TRANSFER_FEE;
+            memo = ?Blob.fromArray([84, 80, 85, 80, 0, 0, 0, 0]);
+            created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
+          });
+          switch (transfer) {
+            case (#Err(err)) { return #err("Cycle conversion transfer failed: " # debug_show(err)) };
+            case (#Ok(index)) {
+              let index64 = Nat64.fromNat(index);
+              pendingTopUpBlock := ?index64;
+              index64
             };
-            case (#Err(err)) {
-              #err("Cycles ledger withdraw error: " # debug_show(err))
-            };
-          };
-        } catch (e) {
-          #err("CMC notify failed: " # Error.message(e) # ". Cycles may not have been minted—check ledger.")
+          }
         };
       };
-    };
+      // Persist the block before notifying. If notification fails, retry this
+      // same payment on the next batch rather than transferring ICP twice.
+      switch (await cycleService.notify_top_up({ block_index = block; canister_id = selfPrincipal })) {
+        case (#Ok(_)) { pendingTopUpBlock := null; #ok(()) };
+        case (#Err(#Refunded(_))) { pendingTopUpBlock := null; #err("Cycle payment refunded by CMC") };
+        case (#Err(err)) { #err("Cycle conversion pending: " # debug_show(err)) };
+      }
+    } catch (_) { #err("Cycle conversion pending; the next batch will retry") }
+    finally { conversionInFlight := false };
   };
 
   private func chargeUser(caller : Principal, amount : Nat) : async Result.Result<Nat, Text> {
@@ -621,7 +533,7 @@ persistent actor Self {
         amount = amount;
         fee = ?ICP_TRANSFER_FEE;
         memo = null;
-        created_at_time = null;
+        created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
       })
     } catch (e) {
       return #err("Ledger transfer failed: " # Error.message(e));
@@ -629,13 +541,12 @@ persistent actor Self {
 
     switch (transferResult) {
       case (#Ok(block)) { #ok(block) };
-      case (#Err(#InsufficientFunds)) { #err("Ledger reports insufficient funds") };
+      case (#Err(#InsufficientFunds(_))) { #err("Ledger reports insufficient funds") };
       case (#Err(#BadFee({ expected_fee }))) {
         #err("Incorrect fee. Expected " # Nat.toText(expected_fee))
       };
-      case (#Err(#GenericError({ message }))) {
-        #err("Ledger error: " # message)
-      };
+      case (#Err(#GenericError({ message }))) { #err("Ledger error: " # message) };
+      case (#Err(err)) { #err("Ledger rejected transfer: " # debug_show(err)) };
     };
   };
 
@@ -645,17 +556,17 @@ persistent actor Self {
       return;
     };
 
-    let refundable = amount - ICP_TRANSFER_FEE;
+    let refundable = subtractFloor(amount, ICP_TRANSFER_FEE);
     let toAccount : Account = { owner = Principal.fromActor(Self); subaccount = ?subaccount(caller) };
 
     try {
-      let result = await ledger().icrc1_transfer({
+        let result = await ledger().icrc1_transfer({
         from_subaccount = null;
         to = toAccount;
         amount = refundable;
         fee = ?ICP_TRANSFER_FEE;
         memo = null;
-        created_at_time = null;
+        created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
       });
 
       switch (result) {
@@ -694,6 +605,8 @@ persistent actor Self {
   };
 
   public shared ({ caller }) func public_key() : async Blob {
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { throw Error.reject(msg) }; case (#ok(())) {} };
     let { public_key } = await IC.vetkd_public_key({
       canister_id = null;
       context = context(caller);
@@ -708,6 +621,8 @@ persistent actor Self {
     subaccount : Blob;
     balance : Nat;
   } {
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { throw Error.reject(msg) }; case (#ok(())) {} };
     let callerSub = subaccount(caller);
     let account : Account = { owner = Principal.fromActor(Self); subaccount = ?callerSub };
     let balance = try {
@@ -724,53 +639,58 @@ persistent actor Self {
   };
 
   public shared ({ caller }) func transfer_icp(to_text : Text, amount : Nat) : async Result.Result<Nat, Text> {
-    if (amount == 0) {
-      return #err("Amount must be greater than zero");
-    };
+    await* acquire(caller);
+    try {
+      switch (checkRateLimit(caller)) { case (#err(msg)) { return #err(msg) }; case (#ok(())) {} };
+      if (amount == 0) {
+        return #err("Amount must be greater than zero");
+      };
 
-    let callerSub = subaccount(caller);
-    let userAccount : Account = { owner = Principal.fromActor(Self); subaccount = ?callerSub };
-    let balance = try {
-      await ledger().icrc1_balance_of(userAccount)
-    } catch (e) {
-      return #err("Ledger unavailable: " # Error.message(e));
-    };
+      let callerSub = subaccount(caller);
+      let userAccount : Account = { owner = Principal.fromActor(Self); subaccount = ?callerSub };
+      let balance = try {
+        await ledger().icrc1_balance_of(userAccount)
+      } catch (e) {
+        return #err("Ledger unavailable: " # Error.message(e));
+      };
 
-    let principalRecipient : ?Principal = try {
-      ?Principal.fromText(to_text)
-    } catch (_) { null };
+      let principalRecipient : ?Principal = try {
+        ?Principal.fromText(to_text)
+      } catch (_) { null };
 
-    switch (principalRecipient) {
-      case null { return #err("Invalid recipient: must be a principal ID") };
-      case (?toPrincipal) {
-        let required = amount + ICP_TRANSFER_FEE;
-        if (balance < required) {
-          return #err("Insufficient balance to cover amount and fees");
-        };
-
-        let transferResult = try {
-          await ledger().icrc1_transfer({
-            from_subaccount = ?callerSub;
-            to = { owner = toPrincipal; subaccount = null };
-            amount = amount;
-            fee = ?ICP_TRANSFER_FEE;
-            memo = null;
-            created_at_time = null;
-          })
-        } catch (e) {
-          return #err("Ledger transfer failed: " # Error.message(e));
-        };
-
-        switch (transferResult) {
-          case (#Ok(block)) { #ok(block) };
-          case (#Err(#InsufficientFunds)) { #err("Ledger reports insufficient funds") };
-          case (#Err(#BadFee({ expected_fee }))) {
-            #err("Incorrect fee. Expected " # Nat.toText(expected_fee))
+      switch (principalRecipient) {
+        case null { return #err("Invalid recipient: must be a principal ID") };
+        case (?toPrincipal) {
+          let required = amount + ICP_TRANSFER_FEE;
+          if (balance < required) {
+            return #err("Insufficient balance to cover amount and fees");
           };
-          case (#Err(#GenericError({ message }))) { #err("Ledger error: " # message) };
+
+          let transferResult = try {
+            await ledger().icrc1_transfer({
+              from_subaccount = ?callerSub;
+              to = { owner = toPrincipal; subaccount = null };
+              amount = amount;
+              fee = ?ICP_TRANSFER_FEE;
+              memo = null;
+              created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
+            })
+          } catch (e) {
+            return #err("Ledger transfer failed: " # Error.message(e));
+          };
+
+          switch (transferResult) {
+            case (#Ok(block)) { #ok(block) };
+            case (#Err(#InsufficientFunds(_))) { #err("Ledger reports insufficient funds") };
+            case (#Err(#BadFee({ expected_fee }))) {
+              #err("Incorrect fee. Expected " # Nat.toText(expected_fee))
+            };
+            case (#Err(#GenericError({ message }))) { #err("Ledger error: " # message) };
+            case (#Err(err)) { #err("Ledger rejected transfer: " # debug_show(err)) };
+          };
         };
       };
-    };
+    } finally { release(caller) };
   };
 
   private func estimateCostInternal(operation : Text, count : Nat, _caller : Principal) : async {
@@ -778,6 +698,10 @@ persistent actor Self {
     icp_e8s : Nat;
     fallback_used : Bool;
   } {
+    await* requireAuthenticated(_caller);
+    if (count == 0 or count > 50 or (operation != "encrypt" and operation != "decrypt" and operation != "derive")) {
+      throw Error.reject("Invalid operation estimate");
+    };
     let cycles = operationCycles(operation, count);
     let { icp_e8s; fallback_used } = await cyclesToIcp(cycles);
     var capped = icp_e8s;
@@ -794,6 +718,8 @@ persistent actor Self {
     icp_e8s : Nat;
     fallback_used : Bool;
   } {
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { throw Error.reject(msg) }; case (#ok(())) {} };
     await estimateCostInternal(operation, count, caller);
   };
 
@@ -806,15 +732,19 @@ persistent actor Self {
     icp_e8s : Nat;
     fallback_used : Bool;
   } {
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { throw Error.reject(msg) }; case (#ok(())) {} };
     await estimateCostInternal(args.operation, args.count, caller);
   };
 
-  public shared func refresh_pricing() : async {
+  public shared ({ caller }) func refresh_pricing() : async {
     last_rate : Nat;
     last_refresh_nanoseconds : Int;
     fallback_used : Bool;
   } {
-    let { rate; fallback_used } = await refreshXdrRate(true);
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { throw Error.reject(msg) }; case (#ok(())) {} };
+    let { rate; fallback_used } = await refreshXdrRate(false);
     {
       last_rate = rate;
       last_refresh_nanoseconds = last_xdr_refresh_ns;
@@ -823,20 +753,22 @@ persistent actor Self {
   };
 
   public query ({ caller }) func seed_count() : async Nat {
+    if (Principal.isAnonymous(caller)) return 0;
     switch (findOwnerIndex(caller)) {
       case (?idx) { let (_, seeds) = seedsByOwnerV2[idx]; seeds.size() };
       case null { 0 };
     };
   };
 
-  public query ({ caller }) func get_seed_names() : async [{ name : Text; has_image : Bool }] {
+  public query ({ caller }) func get_seed_names() : async [{ name : Text; has_image : Bool; encryption_version : Nat }] {
+    if (Principal.isAnonymous(caller)) return [];
     switch (findOwnerIndex(caller)) {
       case (?idx) {
         let (_, seeds) = seedsByOwnerV2[idx];
-        Array.map<Seed, { name : Text; has_image : Bool }>(
+        Array.map<Seed, { name : Text; has_image : Bool; encryption_version : Nat }>(
           seeds,
-          func(s : Seed) : { name : Text; has_image : Bool } {
-            { name = s.name; has_image = switch (s.image_cipher) { case (?_) true; case null false } };
+          func(s : Seed) : { name : Text; has_image : Bool; encryption_version : Nat } {
+            { name = s.name; has_image = switch (s.image_cipher) { case (?_) true; case null false }; encryption_version = if (validEnvelope(s.seed_cipher, s.seed_iv, MAX_SEED_CIPHER_BYTES)) { 2 } else { 1 } };
           },
         );
       };
@@ -845,46 +777,50 @@ persistent actor Self {
   };
 
   public shared ({ caller }) func encrypted_symmetric_key_for_seed(name : Text, transport_public_key : Blob) : async Blob {
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { throw Error.reject(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { throw Error.reject(msg) };
-      case (#ok(())) {};
-    };
-
-    let { icp_e8s } = await estimate_cost("derive", 1);
-    switch (assertCostWithinLimit(icp_e8s)) {
-      case (#err(msg)) { throw Error.reject(msg) };
-      case (#ok(())) {};
-    };
-    var charged = false;
-
-    switch (await chargeUser(caller, icp_e8s)) {
-      case (#err(msg)) { throw Error.reject(msg) };
-      case (#ok(_)) { charged := true };
-    };
-
+    await* acquire(caller);
     try {
-      let input : Blob = Text.encodeUtf8(normalizedName);
-      let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
-        input;
-        context = context(caller);
-        key_id = keyId();
-        transport_public_key;
-      });
-
-      let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { icp_e8s - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-      ignore await convertToCycles(amountToConvert);
-      audit("Derived encrypted symmetric key for seed", caller);
-      encrypted_key;
-    } catch (e) {
-      if (charged) {
-        await refundUser(caller, icp_e8s, "derive key: " # Error.message(e));
+      await* validateTransport(transport_public_key);
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { throw Error.reject(msg) };
+        case (#ok(n)) { n };
       };
-      throw Error.reject("Failed to derive encrypted key");
-    };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { throw Error.reject(msg) };
+        case (#ok(())) {};
+      };
+
+      let { icp_e8s } = await estimateCostInternal("derive", 1, caller);
+      switch (assertCostWithinLimit(icp_e8s)) {
+        case (#err(msg)) { throw Error.reject(msg) };
+        case (#ok(())) {};
+      };
+      var charged = false;
+
+      switch (await chargeUser(caller, icp_e8s)) {
+        case (#err(msg)) { throw Error.reject(msg) };
+        case (#ok(_)) { charged := true };
+      };
+
+      try {
+          let input : Blob = Text.encodeUtf8(normalizedName);
+        let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
+          input;
+          context = context(caller);
+          key_id = keyId();
+          transport_public_key;
+        });
+
+        let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(icp_e8s, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+        ignore await convertToCycles(amountToConvert);
+        audit("Derived encrypted symmetric key for seed", caller);
+        encrypted_key;
+      } catch (e) {
+        if (charged) {
+          await refundUser(caller, icp_e8s, "derive key: " # Error.message(e));
+        };
+        throw Error.reject("Failed to derive encrypted key");
+      };
+    } finally { release(caller) };
   };
 
   public shared ({ caller }) func add_seed(
@@ -894,150 +830,159 @@ persistent actor Self {
     image_cipher : ?Blob,
     image_iv : ?Blob,
   ) : async Result.Result<(), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    let cipherArr = Blob.toArray(cipher);
-    if (cipherArr.size() == 0) {
-      return #err("Ciphertext cannot be empty");
-    };
-    if (cipherArr.size() > MAX_SEED_CIPHER_BYTES) {
-      return #err("Secret is too long. Limit is 420 characters.");
-    };
-    switch (image_cipher, image_iv) {
-      case (?imgCipher, ?imgIv) {
-        let imgArr = Blob.toArray(imgCipher);
-        if (imgArr.size() == 0) {
-          return #err("Image ciphertext cannot be empty");
-        };
-        if (imgArr.size() > MAX_IMAGE_BYTES) {
-          return #err("Encrypted image is too large. Limit is 1 MB.");
-        };
-        if (Blob.toArray(imgIv).size() == 0) {
-          return #err("Image IV cannot be empty");
-        };
-      };
-      case _ {};
-    };
-
-    switch (findOwnerIndex(caller)) {
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        if (seeds.size() >= MAX_SEEDS_PER_USER) {
-          return #err("Maximum number of seeds reached. Delete one before adding another.");
-        };
-        if (hasSeedName(seeds, normalizedName)) {
-          return #err("Name already exists for this user");
-        };
-      };
-      case null {};
-    };
-
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-
-    var encryptOps : Nat = 1;
-    switch (image_cipher) {
-      case (?_) { encryptOps += 1 };
-      case null {};
-    };
-
-    let { icp_e8s } = await estimate_cost("encrypt", encryptOps);
-    switch (assertCostWithinLimit(icp_e8s)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    var charged = false;
-    let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { icp_e8s - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-
-    if (icp_e8s > 0) {
-      switch (await chargeUser(caller, icp_e8s)) {
-        case (#err(msg)) { return #err(msg) };
-        case (#ok(_)) { charged := true };
-      };
-    };
-
+    await* acquire(caller);
     try {
-      let newSeed : Seed = {
-        name = normalizedName;
-        seed_cipher = cipher;
-        seed_iv = iv;
-        image_cipher = image_cipher;
-        image_iv = image_iv;
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      if (not validEnvelope(cipher, iv, MAX_SEED_CIPHER_BYTES)) return #err("Expected version 2 AES-GCM ciphertext and a 12-byte IV");
+      let cipherArr = Blob.toArray(cipher);
+      if (cipherArr.size() == 0) {
+        return #err("Ciphertext cannot be empty");
+      };
+      if (cipherArr.size() > MAX_SEED_CIPHER_BYTES) {
+        return #err("Secret is too long. Limit is 420 characters.");
+      };
+      switch (image_cipher, image_iv) {
+        case (?imgCipher, ?imgIv) {
+          if (not validEnvelope(imgCipher, imgIv, MAX_IMAGE_BYTES)) return #err("Invalid image encryption envelope");
+          let imgArr = Blob.toArray(imgCipher);
+          if (imgArr.size() == 0) {
+            return #err("Image ciphertext cannot be empty");
+          };
+          if (imgArr.size() > MAX_IMAGE_BYTES) {
+            return #err("Encrypted image is too large. Limit is 1 MB.");
+          };
+          if (Blob.toArray(imgIv).size() == 0) {
+            return #err("Image IV cannot be empty");
+          };
+        };
+        case (null, null) {};
+        case _ { return #err("Image ciphertext and IV must be supplied together") };
       };
 
       switch (findOwnerIndex(caller)) {
         case (?idx) {
           let (_, seeds) = seedsByOwnerV2[idx];
-          let updatedSeeds = Array.append<Seed>(seeds, [newSeed]);
+          if (seeds.size() >= MAX_SEEDS_PER_USER) {
+            return #err("Maximum number of seeds reached. Delete one before adding another.");
+          };
+          if (hasSeedName(seeds, normalizedName)) {
+            return #err("Name already exists for this user");
+          };
+        };
+        case null {};
+      };
+
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+
+      var encryptOps : Nat = 1;
+      switch (image_cipher) {
+        case (?_) { encryptOps += 1 };
+        case null {};
+      };
+
+      let { icp_e8s } = await estimateCostInternal("encrypt", encryptOps, caller);
+      switch (assertCostWithinLimit(icp_e8s)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      var charged = false;
+      let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(icp_e8s, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+
+      if (icp_e8s > 0) {
+        switch (await chargeUser(caller, icp_e8s)) {
+          case (#err(msg)) { return #err(msg) };
+          case (#ok(_)) { charged := true };
+        };
+      };
+
+      try {
+          let newSeed : Seed = {
+          name = normalizedName;
+          seed_cipher = cipher;
+          seed_iv = iv;
+          image_cipher = image_cipher;
+          image_iv = image_iv;
+        };
+
+        switch (findOwnerIndex(caller)) {
+          case (?idx) {
+            let (_, seeds) = seedsByOwnerV2[idx];
+            let updatedSeeds = Array.append<Seed>(seeds, [newSeed]);
+            let updatedOwners = Array.tabulate<(Principal, [Seed])>(
+              seedsByOwnerV2.size(),
+              func(j : Nat) : (Principal, [Seed]) {
+                if (j == idx) {
+                  (caller, updatedSeeds)
+                } else {
+                  seedsByOwnerV2[j]
+                }
+              },
+            );
+            seedsByOwnerV2 := updatedOwners;
+          };
+          case null {
+            seedsByOwnerV2 := Array.append<(Principal, [Seed])>(seedsByOwnerV2, [(caller, [newSeed])]);
+          };
+        };
+
+        if (icp_e8s > 0) {
+          ignore await convertToCycles(amountToConvert);
+        };
+        audit("Added seed " # normalizedName, caller);
+        #ok(());
+      } catch (e) {
+        if (charged) {
+          await refundUser(caller, icp_e8s, "add seed: " # Error.message(e));
+        };
+        #err("Failed to save seed. Please try again.");
+      };
+    } finally { release(caller) };
+  };
+
+  public shared ({ caller }) func delete_seed(name : Text) : async Result.Result<(), Text> {
+    await* acquire(caller);
+    try {
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (owner, seeds) = seedsByOwnerV2[idx];
+          let filtered = Array.filter<Seed>(seeds, func(s : Seed) : Bool { not sameName(s.name, normalizedName) });
+          if (filtered.size() == seeds.size()) {
+            return #err("Seed not found: " # normalizedName);
+          };
+
           let updatedOwners = Array.tabulate<(Principal, [Seed])>(
             seedsByOwnerV2.size(),
             func(j : Nat) : (Principal, [Seed]) {
               if (j == idx) {
-                (caller, updatedSeeds)
+                (owner, filtered)
               } else {
                 seedsByOwnerV2[j]
               }
             },
           );
           seedsByOwnerV2 := updatedOwners;
+          audit("Deleted seed " # normalizedName, caller);
+          #ok(());
         };
-        case null {
-          seedsByOwnerV2 := Array.append<(Principal, [Seed])>(seedsByOwnerV2, [(caller, [newSeed])]);
-        };
       };
-
-      if (icp_e8s > 0) {
-        ignore await convertToCycles(amountToConvert);
-      };
-      audit("Added seed " # normalizedName, caller);
-      #ok(());
-    } catch (e) {
-      if (charged) {
-        await refundUser(caller, icp_e8s, "add seed: " # Error.message(e));
-      };
-      #err("Failed to save seed. Please try again.");
-    };
-  };
-
-  public shared ({ caller }) func delete_seed(name : Text) : async Result.Result<(), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (owner, seeds) = seedsByOwnerV2[idx];
-        let filtered = Array.filter<Seed>(seeds, func(s : Seed) : Bool { not sameName(s.name, normalizedName) });
-        if (filtered.size() == seeds.size()) {
-          return #err("Seed not found: " # normalizedName);
-        };
-
-        let updatedOwners = Array.tabulate<(Principal, [Seed])>(
-          seedsByOwnerV2.size(),
-          func(j : Nat) : (Principal, [Seed]) {
-            if (j == idx) {
-              (owner, filtered)
-            } else {
-              seedsByOwnerV2[j]
-            }
-          },
-        );
-        seedsByOwnerV2 := updatedOwners;
-        audit("Deleted seed " # normalizedName, caller);
-        #ok(());
-      };
-    };
+    } finally { release(caller) };
   };
 
   public shared ({ caller }) func add_image(
@@ -1045,360 +990,382 @@ persistent actor Self {
     image_cipher : Blob,
     image_iv : Blob,
   ) : async Result.Result<(), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-
-    let imgArr = Blob.toArray(image_cipher);
-    if (imgArr.size() == 0) {
-      return #err("Image ciphertext cannot be empty");
-    };
-    if (imgArr.size() > MAX_IMAGE_BYTES) {
-      return #err("Encrypted image is too large. Limit is 1 MB.");
-    };
-    if (Blob.toArray(image_iv).size() == 0) {
-      return #err("Image IV cannot be empty");
-    };
-
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-
-    let { icp_e8s } = await estimate_cost("encrypt", 1);
-    switch (assertCostWithinLimit(icp_e8s)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-
-    var charged = false;
-    let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { icp_e8s - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-
-    if (icp_e8s > 0) {
-      switch (await chargeUser(caller, icp_e8s)) {
-        case (#err(msg)) { return #err(msg) };
-        case (#ok(_)) { charged := true };
-      };
-    };
-
+    await* acquire(caller);
     try {
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+
+      if (not validEnvelope(image_cipher, image_iv, MAX_IMAGE_BYTES)) return #err("Invalid image encryption envelope");
+      let imgArr = Blob.toArray(image_cipher);
+      if (imgArr.size() == 0) {
+        return #err("Image ciphertext cannot be empty");
+      };
+      if (imgArr.size() > MAX_IMAGE_BYTES) {
+        return #err("Encrypted image is too large. Limit is 1 MB.");
+      };
+      if (Blob.toArray(image_iv).size() == 0) {
+        return #err("Image IV cannot be empty");
+      };
+
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+
       switch (findOwnerIndex(caller)) {
-        case null { return #err("No seeds found for this user") };
-        case (?idx) {
-          let (owner, seeds) = seedsByOwnerV2[idx];
-          var updated = Array.tabulateVar<Seed>(seeds.size(), func(i : Nat) : Seed { seeds[i] });
-          var found = false;
+        case null { return #err("Item not found") };
+        case (?idx) { if (not hasSeedName(seedsByOwnerV2[idx].1, normalizedName)) return #err("Item not found") };
+      };
+      let { icp_e8s } = await estimateCostInternal("encrypt", 1, caller);
+      switch (assertCostWithinLimit(icp_e8s)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
 
-          var i : Nat = 0;
-          while (i < updated.size()) {
-            if (sameName(updated[i].name, normalizedName)) {
-              updated[i] := {
-                name = updated[i].name;
-                seed_cipher = updated[i].seed_cipher;
-                seed_iv = updated[i].seed_iv;
-                image_cipher = ?image_cipher;
-                image_iv = ?image_iv;
-              };
-              found := true;
-              i := updated.size();
-            } else {
-              i += 1;
-            };
-          };
+      var charged = false;
+      let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(icp_e8s, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
 
-          if (not found) {
-            return #err("Seed not found: " # normalizedName);
-          };
-
-          let immutableUpdated = Array.freeze<Seed>(updated);
-
-          let updatedOwners = Array.tabulate<(Principal, [Seed])>(
-            seedsByOwnerV2.size(),
-            func(j : Nat) : (Principal, [Seed]) {
-              if (j == idx) {
-                (owner, immutableUpdated)
-              } else {
-                seedsByOwnerV2[j]
-              }
-            },
-          );
-          seedsByOwnerV2 := updatedOwners;
+      if (icp_e8s > 0) {
+        switch (await chargeUser(caller, icp_e8s)) {
+          case (#err(msg)) { return #err(msg) };
+          case (#ok(_)) { charged := true };
         };
       };
 
-      if (icp_e8s > 0) {
-        ignore await convertToCycles(amountToConvert);
+      try {
+          switch (findOwnerIndex(caller)) {
+          case null { return #err("No seeds found for this user") };
+          case (?idx) {
+            let (owner, seeds) = seedsByOwnerV2[idx];
+            let updated = Array.tabulateVar<Seed>(seeds.size(), func(i : Nat) : Seed { seeds[i] });
+            var found = false;
+
+            var i : Nat = 0;
+            while (i < updated.size()) {
+              if (sameName(updated[i].name, normalizedName)) {
+                updated[i] := {
+                  name = updated[i].name;
+                  seed_cipher = updated[i].seed_cipher;
+                  seed_iv = updated[i].seed_iv;
+                  image_cipher = ?image_cipher;
+                  image_iv = ?image_iv;
+                };
+                found := true;
+                i := updated.size();
+              } else {
+                i += 1;
+              };
+            };
+
+            if (not found) {
+              return #err("Seed not found: " # normalizedName);
+            };
+
+            let immutableUpdated = Array.freeze<Seed>(updated);
+
+            let updatedOwners = Array.tabulate<(Principal, [Seed])>(
+              seedsByOwnerV2.size(),
+              func(j : Nat) : (Principal, [Seed]) {
+                if (j == idx) {
+                  (owner, immutableUpdated)
+                } else {
+                  seedsByOwnerV2[j]
+                }
+              },
+            );
+            seedsByOwnerV2 := updatedOwners;
+          };
+        };
+
+        if (icp_e8s > 0) {
+          ignore await convertToCycles(amountToConvert);
+        };
+        audit("Added image to seed " # normalizedName, caller);
+        #ok(());
+      } catch (e) {
+        if (charged) {
+          await refundUser(caller, icp_e8s, "add image: " # Error.message(e));
+        };
+        #err("Failed to save image. Please try again.");
       };
-      audit("Added image to seed " # normalizedName, caller);
-      #ok(());
-    } catch (e) {
-      if (charged) {
-        await refundUser(caller, icp_e8s, "add image: " # Error.message(e));
-      };
-      #err("Failed to save image. Please try again.");
-    };
+    } finally { release(caller) };
   };
 
   public shared ({ caller }) func get_seed_cipher(name : Text) : async Result.Result<(Blob, Blob), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        var found : ?(Blob, Blob) = null;
-        label search for (s in Array.vals(seeds)) {
-          if (sameName(s.name, normalizedName)) {
-            found := ?(s.seed_cipher, s.seed_iv);
-            break search;
+    await* acquire(caller);
+    try {
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (_, seeds) = seedsByOwnerV2[idx];
+          var found : ?(Blob, Blob) = null;
+          label search for (s in Array.vals(seeds)) {
+            if (sameName(s.name, normalizedName)) {
+              found := ?(s.seed_cipher, s.seed_iv);
+              break search;
+            };
           };
-        };
-        switch (found) {
-          case null { #err("Seed not found: " # normalizedName) };
-          case (?pair) {
-            let { icp_e8s } = await estimate_cost("decrypt", 1);
-            switch (assertCostWithinLimit(icp_e8s)) {
-              case (#err(msg)) { return #err(msg) };
-              case (#ok(())) {};
-            };
-            var charged = false;
-            if (icp_e8s > 0) {
-              switch (await chargeUser(caller, icp_e8s)) {
+          switch (found) {
+            case null { #err("Seed not found: " # normalizedName) };
+            case (?pair) {
+              let { icp_e8s } = await estimateCostInternal("decrypt", 1, caller);
+              switch (assertCostWithinLimit(icp_e8s)) {
                 case (#err(msg)) { return #err(msg) };
-                case (#ok(_)) { charged := true };
+                case (#ok(())) {};
               };
-            };
-
-            try {
+              var charged = false;
               if (icp_e8s > 0) {
-                let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { icp_e8s - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-                ignore await convertToCycles(amountToConvert);
+                switch (await chargeUser(caller, icp_e8s)) {
+                  case (#err(msg)) { return #err(msg) };
+                  case (#ok(_)) { charged := true };
+                };
               };
-              audit("Retrieved cipher only for seed " # normalizedName, caller);
-              #ok(pair);
-            } catch (e) {
-              if (charged) {
-                await refundUser(caller, icp_e8s, "decrypt seed: " # Error.message(e));
+
+              try {
+                  if (icp_e8s > 0) {
+                  let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(icp_e8s, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+                  ignore await convertToCycles(amountToConvert);
+                };
+                audit("Retrieved cipher only for seed " # normalizedName, caller);
+                #ok(pair);
+              } catch (e) {
+                if (charged) {
+                  await refundUser(caller, icp_e8s, "decrypt seed: " # Error.message(e));
+                };
+                #err("Failed to retrieve seed");
               };
-              #err("Failed to retrieve seed");
             };
           };
         };
       };
-    };
+    } finally { release(caller) };
   };
 
   public shared ({ caller }) func get_seed_cipher_and_key(
     name : Text,
     transport_public_key : Blob,
   ) : async Result.Result<(Blob, Blob, Blob), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        var found : ?(Blob, Blob) = null;
-        label search for (s in Array.vals(seeds)) {
-          if (sameName(s.name, normalizedName)) {
-            found := ?(s.seed_cipher, s.seed_iv);
-            break search;
+    await* acquire(caller);
+    try {
+      await* validateTransport(transport_public_key);
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (_, seeds) = seedsByOwnerV2[idx];
+          var found : ?(Blob, Blob) = null;
+          label search for (s in Array.vals(seeds)) {
+            if (sameName(s.name, normalizedName)) {
+              found := ?(s.seed_cipher, s.seed_iv);
+              break search;
+            };
           };
-        };
 
-        switch (found) {
-          case null { #err("Seed not found: " # normalizedName) };
-          case (?pair) {
-            let decryptCost = await estimate_cost("decrypt", 1);
-            let deriveCost = await estimate_cost("derive", 1);
-            let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
-            switch (assertCostWithinLimit(total)) {
-              case (#err(msg)) { return #err(msg) };
-              case (#ok(())) {};
-            };
-            var charged = false;
-
-            if (total > 0) {
-              switch (await chargeUser(caller, total)) {
+          switch (found) {
+            case null { #err("Seed not found: " # normalizedName) };
+            case (?pair) {
+              let decryptCost = await estimateCostInternal("decrypt", 1, caller);
+              let deriveCost = await estimateCostInternal("derive", 1, caller);
+              let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
+              switch (assertCostWithinLimit(total)) {
                 case (#err(msg)) { return #err(msg) };
-                case (#ok(_)) { charged := true };
+                case (#ok(())) {};
               };
-            };
-
-            try {
-              let input : Blob = Text.encodeUtf8(normalizedName);
-              let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
-                input;
-                context = context(caller);
-                key_id = keyId();
-                transport_public_key;
-              });
+              var charged = false;
 
               if (total > 0) {
-                let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { total - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-                ignore await convertToCycles(amountToConvert);
-              };
-
-              let (cipher, iv) = pair;
-              audit("Retrieved cipher and vetKD key for seed " # normalizedName, caller);
-              #ok((cipher, iv, encrypted_key));
-            } catch (e) {
-              if (charged) {
-                await refundUser(caller, total, "decrypt and derive: " # Error.message(e));
-              };
-              #err("Failed to retrieve seed");
-            };
-          };
-        };
-      };
-    };
-  };
-
-  public shared ({ caller }) func get_image_cipher(name : Text) : async Result.Result<(Blob, Blob), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        var found : ?Seed = null;
-        label search for (s in Array.vals(seeds)) {
-          if (sameName(s.name, normalizedName)) {
-            found := ?s;
-            break search;
-          };
-        };
-
-        switch (found) {
-          case null { #err("Seed not found: " # normalizedName) };
-          case (?seed) {
-            switch (seed.image_cipher, seed.image_iv) {
-              case (?cipher, ?ivVal) {
-                let { icp_e8s } = await estimate_cost("decrypt", 1);
-                switch (assertCostWithinLimit(icp_e8s)) {
+                switch (await chargeUser(caller, total)) {
                   case (#err(msg)) { return #err(msg) };
-                  case (#ok(())) {};
+                  case (#ok(_)) { charged := true };
                 };
+              };
 
-                var charged = false;
-                if (icp_e8s > 0) {
-                  switch (await chargeUser(caller, icp_e8s)) {
-                    case (#err(msg)) { return #err(msg) };
-                    case (#ok(_)) { charged := true };
-                  };
-                };
+              try {
+                  let input : Blob = Text.encodeUtf8(normalizedName);
+                let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
+                  input;
+                  context = context(caller);
+                  key_id = keyId();
+                  transport_public_key;
+                });
 
-                if (icp_e8s > 0) {
-                  let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { icp_e8s - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
+                if (total > 0) {
+                  let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(total, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
                   ignore await convertToCycles(amountToConvert);
                 };
 
-                audit("Retrieved encrypted image for seed " # normalizedName, caller);
-                #ok((cipher, ivVal));
+                let (cipher, iv) = pair;
+                audit("Retrieved cipher and vetKD key for seed " # normalizedName, caller);
+                #ok((cipher, iv, encrypted_key));
+              } catch (e) {
+                if (charged) {
+                  await refundUser(caller, total, "decrypt and derive: " # Error.message(e));
+                };
+                #err("Failed to retrieve seed");
               };
-              case _ { #err("No image found for this seed") };
             };
           };
         };
       };
-    };
+    } finally { release(caller) };
+  };
+
+  public shared ({ caller }) func get_image_cipher(name : Text) : async Result.Result<(Blob, Blob), Text> {
+    await* acquire(caller);
+    try {
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (_, seeds) = seedsByOwnerV2[idx];
+          var found : ?Seed = null;
+          label search for (s in Array.vals(seeds)) {
+            if (sameName(s.name, normalizedName)) {
+              found := ?s;
+              break search;
+            };
+          };
+
+          switch (found) {
+            case null { #err("Seed not found: " # normalizedName) };
+            case (?seed) {
+              switch (seed.image_cipher, seed.image_iv) {
+                case (?cipher, ?ivVal) {
+                  let { icp_e8s } = await estimateCostInternal("decrypt", 1, caller);
+                  switch (assertCostWithinLimit(icp_e8s)) {
+                    case (#err(msg)) { return #err(msg) };
+                    case (#ok(())) {};
+                  };
+
+                  var charged = false;
+                  if (icp_e8s > 0) {
+                    switch (await chargeUser(caller, icp_e8s)) {
+                      case (#err(msg)) { return #err(msg) };
+                      case (#ok(_)) { charged := true };
+                    };
+                  };
+
+                  if (icp_e8s > 0) {
+                    let amountToConvert = if (icp_e8s > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(icp_e8s, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+                    ignore await convertToCycles(amountToConvert);
+                  };
+
+                  audit("Retrieved encrypted image for seed " # normalizedName, caller);
+                  #ok((cipher, ivVal));
+                };
+                case _ { #err("No image found for this seed") };
+              };
+            };
+          };
+        };
+      };
+    } finally { release(caller) };
   };
 
   public shared ({ caller }) func get_image_cipher_and_key(
     name : Text,
     transport_public_key : Blob,
   ) : async Result.Result<(Blob, Blob, Blob), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        var found : ?Seed = null;
-        label search for (s in Array.vals(seeds)) {
-          if (sameName(s.name, normalizedName)) {
-            found := ?s;
-            break search;
+    await* acquire(caller);
+    try {
+      await* validateTransport(transport_public_key);
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (_, seeds) = seedsByOwnerV2[idx];
+          var found : ?Seed = null;
+          label search for (s in Array.vals(seeds)) {
+            if (sameName(s.name, normalizedName)) {
+              found := ?s;
+              break search;
+            };
           };
-        };
 
-        switch (found) {
-          case null { #err("Seed not found: " # normalizedName) };
-          case (?seed) {
-            switch (seed.image_cipher, seed.image_iv) {
-              case (?cipher, ?ivVal) {
-                let decryptCost = await estimate_cost("decrypt", 1);
-                let deriveCost = await estimate_cost("derive", 1);
-                let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
-                switch (assertCostWithinLimit(total)) { case (#err(msg)) { return #err(msg) }; case (#ok(())) {} };
+          switch (found) {
+            case null { #err("Seed not found: " # normalizedName) };
+            case (?seed) {
+              switch (seed.image_cipher, seed.image_iv) {
+                case (?cipher, ?ivVal) {
+                  let decryptCost = await estimateCostInternal("decrypt", 1, caller);
+                  let deriveCost = await estimateCostInternal("derive", 1, caller);
+                  let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
+                  switch (assertCostWithinLimit(total)) { case (#err(msg)) { return #err(msg) }; case (#ok(())) {} };
 
-                var charged = false;
-                if (total > 0) {
-                  switch (await chargeUser(caller, total)) {
-                    case (#err(msg)) { return #err(msg) };
-                    case (#ok(_)) { charged := true };
-                  };
-                };
-
-                try {
-                  let input : Blob = Text.encodeUtf8(normalizedName);
-                  let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
-                    input;
-                    context = context(caller);
-                    key_id = keyId();
-                    transport_public_key;
-                  });
-
+                  var charged = false;
                   if (total > 0) {
-                    let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { total - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-                    ignore await convertToCycles(amountToConvert);
+                    switch (await chargeUser(caller, total)) {
+                      case (#err(msg)) { return #err(msg) };
+                      case (#ok(_)) { charged := true };
+                    };
                   };
 
-                  audit("Retrieved image cipher and vetKD key for seed " # normalizedName, caller);
-                  #ok((cipher, ivVal, encrypted_key));
-                } catch (e) {
-                  if (charged) {
-                    await refundUser(caller, total, "decrypt and derive image: " # Error.message(e));
+                  try {
+                      let input : Blob = Text.encodeUtf8(normalizedName);
+                    let { encrypted_key } = await (with cycles = 26_153_846_153) IC.vetkd_derive_key({
+                      input;
+                      context = context(caller);
+                      key_id = keyId();
+                      transport_public_key;
+                    });
+
+                    if (total > 0) {
+                      let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(total, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+                      ignore await convertToCycles(amountToConvert);
+                    };
+
+                    audit("Retrieved image cipher and vetKD key for seed " # normalizedName, caller);
+                    #ok((cipher, ivVal, encrypted_key));
+                  } catch (e) {
+                    if (charged) {
+                      await refundUser(caller, total, "decrypt and derive image: " # Error.message(e));
+                    };
+                    #err("Failed to retrieve image");
                   };
-                  #err("Failed to retrieve image");
                 };
+                case _ { #err("No image found for this seed") };
               };
-              case _ { #err("No image found for this seed") };
             };
           };
         };
       };
-    };
+    } finally { release(caller) };
   };
 
   // Retrieve the seed cipher, optional image cipher, and vetKD-derived key together so the
@@ -1407,81 +1374,119 @@ persistent actor Self {
     name : Text,
     transport_public_key : Blob,
   ) : async Result.Result<(Blob, Blob, ?Blob, ?Blob, Blob), Text> {
-    ensureSeedsMigrated();
-    let normalizedName = switch (validateRequestedName(name)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(n)) { n };
-    };
+    await* acquire(caller);
+    try {
+      await* validateTransport(transport_public_key);
+      ensureSeedsMigrated();
+      let normalizedName = switch (validateRequestedName(name)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(n)) { n };
+      };
 
-    switch (checkRateLimit(caller)) {
-      case (#err(msg)) { return #err(msg) };
-      case (#ok(())) {};
-    };
+      switch (checkRateLimit(caller)) {
+        case (#err(msg)) { return #err(msg) };
+        case (#ok(())) {};
+      };
 
-    switch (findOwnerIndex(caller)) {
-      case null { #err("No seeds found for this user") };
-      case (?idx) {
-        let (_, seeds) = seedsByOwnerV2[idx];
-        var found : ?Seed = null;
-        label search for (s in Array.vals(seeds)) {
-          if (sameName(s.name, normalizedName)) {
-            found := ?s;
-            break search;
+      switch (findOwnerIndex(caller)) {
+        case null { #err("No seeds found for this user") };
+        case (?idx) {
+          let (_, seeds) = seedsByOwnerV2[idx];
+          var found : ?Seed = null;
+          label search for (s in Array.vals(seeds)) {
+            if (sameName(s.name, normalizedName)) {
+              found := ?s;
+              break search;
+            };
           };
-        };
 
-        switch (found) {
-          case null { #err("Seed not found: " # normalizedName) };
-          case (?seed) {
-            var decryptOps : Nat = 1;
-            switch (seed.image_cipher) {
-              case (?_) { decryptOps += 1 };
-              case null {};
-            };
+          switch (found) {
+            case null { #err("Seed not found: " # normalizedName) };
+            case (?seed) {
+              var decryptOps : Nat = 1;
+              switch (seed.image_cipher) {
+                case (?_) { decryptOps += 1 };
+                case null {};
+              };
 
-            let decryptCost = await estimate_cost("decrypt", decryptOps);
-            let deriveCost = await estimate_cost("derive", 1);
-            let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
-            switch (assertCostWithinLimit(total)) {
-              case (#err(msg)) { return #err(msg) };
-              case (#ok(())) {};
-            };
-
-            var charged = false;
-            if (total > 0) {
-              switch (await chargeUser(caller, total)) {
+              let decryptCost = await estimateCostInternal("decrypt", decryptOps, caller);
+              let deriveCost = await estimateCostInternal("derive", 1, caller);
+              let total = decryptCost.icp_e8s + deriveCost.icp_e8s;
+              switch (assertCostWithinLimit(total)) {
                 case (#err(msg)) { return #err(msg) };
-                case (#ok(_)) { charged := true };
+                case (#ok(())) {};
               };
-            };
 
-            try {
-              let input : Blob = Text.encodeUtf8(normalizedName);
-              let { encrypted_key } = await (with cycles = DERIVE_CYCLE_COST) IC.vetkd_derive_key({
-                input;
-                context = context(caller);
-                key_id = keyId();
-                transport_public_key;
-              });
-
+              var charged = false;
               if (total > 0) {
-                let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { total - ICP_TO_CYCLES_BUFFER_E8S } else { 0 };
-                ignore await convertToCycles(amountToConvert);
+                switch (await chargeUser(caller, total)) {
+                  case (#err(msg)) { return #err(msg) };
+                  case (#ok(_)) { charged := true };
+                };
               };
 
-              audit("Retrieved ciphers and vetKD key for seed " # normalizedName, caller);
-              #ok((seed.seed_cipher, seed.seed_iv, seed.image_cipher, seed.image_iv, encrypted_key));
-            } catch (e) {
-              if (charged) {
-                await refundUser(caller, total, "decrypt seed and attachments: " # Error.message(e));
+              try {
+                  let input : Blob = Text.encodeUtf8(normalizedName);
+                let { encrypted_key } = await (with cycles = DERIVE_CYCLE_COST) IC.vetkd_derive_key({
+                  input;
+                  context = context(caller);
+                  key_id = keyId();
+                  transport_public_key;
+                });
+
+                if (total > 0) {
+                  let amountToConvert = if (total > ICP_TO_CYCLES_BUFFER_E8S) { subtractFloor(total, ICP_TO_CYCLES_BUFFER_E8S) } else { 0 };
+                  ignore await convertToCycles(amountToConvert);
+                };
+
+                audit("Retrieved ciphers and vetKD key for seed " # normalizedName, caller);
+                #ok((seed.seed_cipher, seed.seed_iv, seed.image_cipher, seed.image_iv, encrypted_key));
+              } catch (e) {
+                if (charged) {
+                  await refundUser(caller, total, "decrypt seed and attachments: " # Error.message(e));
+                };
+                #err("Failed to retrieve data");
               };
-              #err("Failed to retrieve data");
             };
           };
         };
       };
-    };
+    } finally { release(caller) };
   };
+
+  public shared ({ caller }) func upgrade_seed_cipher(
+    name : Text, previous_cipher : Blob, cipher : Blob, iv : Blob,
+    image_cipher : ?Blob, image_iv : ?Blob,
+  ) : async Result.Result<(), Text> {
+    await* acquire(caller);
+    try {
+        switch (checkRateLimit(caller)) { case (#err(msg)) { return #err(msg) }; case (#ok(())) {} };
+      if (not validEnvelope(cipher, iv, MAX_SEED_CIPHER_BYTES)) return #err("Invalid encryption envelope");
+      switch (image_cipher, image_iv) {
+        case (?c, ?v) { if (not validEnvelope(c, v, MAX_IMAGE_BYTES)) return #err("Invalid image envelope") };
+        case (null, null) {};
+        case _ { return #err("Incomplete image envelope") };
+      };
+      let idx = switch (findOwnerIndex(caller)) { case null { return #err("Item not found") }; case (?i) { i } };
+      let (_, seeds) = seedsByOwnerV2[idx];
+      var found = false;
+      let updated = Array.map<Seed, Seed>(seeds, func(seed : Seed) : Seed {
+        if (sameName(seed.name, name) and seed.seed_cipher == previous_cipher) {
+          found := true;
+          { name = seed.name; seed_cipher = cipher; seed_iv = iv; image_cipher; image_iv }
+        } else { seed }
+      });
+      if (not found) return #err("Item changed; reveal it again before retrying");
+      seedsByOwnerV2 := Array.tabulate<(Principal, [Seed])>(seedsByOwnerV2.size(), func(i : Nat) : (Principal, [Seed]) {
+        if (i == idx) { (caller, updated) } else { seedsByOwnerV2[i] }
+      });
+      audit("Upgraded legacy encryption; rotate the original secret", caller);
+      #ok(())
+    } finally { release(caller) };
+  };
+
+  // Ingress optimization only. Every protected method also checks authentication.
+  system func inspect({ caller : Principal }) : Bool { not Principal.isAnonymous(caller) };
 
   public query func canister_cycles() : async Nat {
     ExperimentalCycles.balance()
@@ -1501,8 +1506,12 @@ persistent actor Self {
 
   // Provide callers with a short rolling audit history of their own actions.
   public query ({ caller }) func get_audit_log() : async [(Int, Text)] {
+    if (Principal.isAnonymous(caller)) return [];
     switch (Trie.find(auditLogs, callerKey(caller), Principal.equal)) {
-      case (?entries) { entries };
+      case (?entries) {
+        let start = if (entries.size() > 100) { subtractFloor(entries.size(), 100) } else { 0 };
+        Array.tabulate<(Int, Text)>(subtractFloor(entries.size(), start), func(i : Nat) : (Int, Text) { entries[start + i] })
+      };
       case null { [] };
     }
   };
@@ -1510,26 +1519,9 @@ persistent actor Self {
   // Allow authenticated users to trigger conversion of accumulated ICP in the default account into cycles
   // without blocking user-facing calls.
   public shared ({ caller }) func convert_collected_icp() : async Result.Result<(), Text> {
-    if (Principal.isAnonymous(caller)) {
-      return #err("Anonymous callers cannot convert ICP");
-    };
-
-    let selfPrincipal = Principal.fromActor(Self);
-    let defaultAccount : Account = { owner = selfPrincipal; subaccount = null };
-    let balance = try {
-      await ledger().icrc1_balance_of(defaultAccount)
-    } catch (e) {
-      return #err("Ledger unavailable: " # Error.message(e));
-    };
-
-    if (balance <= ICP_TRANSFER_FEE) {
-      return #err("Insufficient ICP to convert after reserving transfer fee");
-    };
-
-    await convertToCycles(balance - ICP_TRANSFER_FEE);
+    await* requireAuthenticated(caller);
+    switch (checkRateLimit(caller)) { case (#err(msg)) { return #err(msg) }; case (#ok(())) {} };
+    await convertToCycles(0);
   };
 
-  system func preupgrade() {
-    ensureSeedsMigrated();
-  };
 };

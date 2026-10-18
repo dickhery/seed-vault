@@ -7,12 +7,16 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "prebuild": "npm run prebuild --workspaces --if-present",
-    "pretest": "npm run prebuild --workspaces --if-present",
+    "pretest": "npm run generate --workspace seed-vault-frontend",
     "start": "npm start --workspaces --if-present",
-    "test": "npm test --workspaces --if-present"
+    "test": "node --test tests/vault-crypto.test.mjs",
+    "test:canister": "node tests/canister-integration.mjs"
   },
   "type": "module",
   "workspaces": [
     "src/seed-vault-frontend"
-  ]
+  ],
+  "devDependencies": {
+    "prettier": "^3.9.10"
+  }
 }

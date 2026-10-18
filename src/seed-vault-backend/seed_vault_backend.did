@@ -1,9 +1,4 @@
-type Result_4 = 
- variant {
-   err: text;
-   ok;
- };
-type Result_3 = 
+type Result_4 =
  variant {
    err: text;
    ok: record {
@@ -14,7 +9,7 @@ type Result_3 =
          blob;
        };
  };
-type Result_2 = 
+type Result_3 =
  variant {
    err: text;
    ok: record {
@@ -22,7 +17,7 @@ type Result_2 =
          blob;
        };
  };
-type Result_1 = 
+type Result_2 =
  variant {
    err: text;
    ok: record {
@@ -31,18 +26,23 @@ type Result_1 =
          blob;
        };
  };
-type Result = 
+type Result_1 =
  variant {
    err: text;
    ok: nat;
  };
+type Result =
+ variant {
+   err: text;
+   ok;
+ };
 service : {
-  add_image: (name: text, image_cipher: blob, image_iv: blob) -> (Result_4);
+  add_image: (name: text, image_cipher: blob, image_iv: blob) -> (Result);
   add_seed: (name: text, cipher: blob, iv: blob, image_cipher: opt blob,
-   image_iv: opt blob) -> (Result_4);
+   image_iv: opt blob) -> (Result);
   canister_cycles: () -> (nat) query;
-  convert_collected_icp: () -> (Result_4);
-  delete_seed: (name: text) -> (Result_4);
+  convert_collected_icp: () -> (Result);
+  delete_seed: (name: text) -> (Result);
   encrypted_symmetric_key_for_seed: (name: text, transport_public_key:
    blob) -> (blob);
   estimate_cost: (operation: text, count: nat) ->
@@ -71,30 +71,34 @@ service : {
                               int;
                               text;
                             }) query;
-  get_ciphers_and_key: (name: text, transport_public_key: blob) -> (Result_3);
-  get_image_cipher: (name: text) -> (Result_2);
+  get_ciphers_and_key: (name: text, transport_public_key: blob) -> (Result_4);
+  get_image_cipher: (name: text) -> (Result_3);
   get_image_cipher_and_key: (name: text, transport_public_key: blob) ->
-   (Result_1);
-  get_seed_cipher: (name: text) -> (Result_2);
+   (Result_2);
+  get_seed_cipher: (name: text) -> (Result_3);
   get_seed_cipher_and_key: (name: text, transport_public_key: blob) ->
-   (Result_1);
-  get_seed_names: () -> (vec record {
-                               has_image: bool;
-                               name: text;
-                             }) query;
+   (Result_2);
+  get_seed_names: () ->
+   (vec record {
+          encryption_version: nat;
+          has_image: bool;
+          name: text;
+        }) query;
   pricing_status: () ->
    (record {
       fallback_used: bool;
       last_rate: nat;
       last_refresh_nanoseconds: int;
     }) query;
+  public_key: () -> (blob);
   refresh_pricing: () ->
    (record {
       fallback_used: bool;
       last_rate: nat;
       last_refresh_nanoseconds: int;
     });
-  public_key: () -> (blob);
   seed_count: () -> (nat) query;
-  transfer_icp: (to_text: text, amount: nat) -> (Result);
+  transfer_icp: (to_text: text, amount: nat) -> (Result_1);
+  upgrade_seed_cipher: (name: text, previous_cipher: blob, cipher: blob, iv:
+   blob, image_cipher: opt blob, image_iv: opt blob) -> (Result);
 }
